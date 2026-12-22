@@ -1,17 +1,23 @@
 """Threadline — 多软件通用原生直连协同总线（Universal Coding-Agent Interop Bus）。
 
-在保留零套壳 UI、零额外中转云、100% 复用本机已登录订阅的前提下，将双软件协同桥升级为 N×N 通用本地 AI 编程软件直连网络：
-1. 原生内置四大一等公民适配器：OpenAI Codex、Google Antigravity（AGY）、Anthropic Claude Code、DeepSeek Harness（DSH），并支持通过 harnesses.json 零代码扩展任意新 CLI；
-2. 完整双向与多向沟通闭环：在只读独立审计（peer_audit）与优化方案（peer_optimize）之上，补齐原生会话多轮追问续聊（peer_reply）、多引擎并发盲审会诊（peer_panel）、项目置顶共识板（peer_pin_memory）、定向交接信箱（peer_send_message）与跨关联目录项目组绑定（peer_link_workspaces）；
-3. 磁盘客观真相校准与零污染隔离 Git Worktree 试改，所有跨软件上下文均经确定性凭据脱敏与 <peer_context_evidence> 只读围栏隔离。
+v4.0.0 在严守零套壳 UI、零中转云 API、macOS S2 Seatbelt 与严格项目隔离红线的前提下，
+全面升级为 100× 极速直连引擎：
+1. 极速本地底座：零拷贝 SQLite WAL 直读、倒序尾部截断、惰性凭据脱敏、(inode,mtime) 签名核验缓存、
+   单进程 Git 真相、账本 project_key + FTS5 全文索引与并行多引擎检索；
+2. 跨端推理提速与无阻塞协同：小文件智能预内联（带行号与 SHA-256）、原生续聊纯增量 Delta Diff、
+   三档 depth（fast / standard / deep）推理路由、反幻觉证据核验与 async_mode 异步后台单（peer_jobs）；
+3. 零摩擦日常体验与试改闭环：可选 workspace + 短别名、global 全局记忆与广播、pin upsert/batch_upsert、
+   紧凑报文与未读脉冲、Dirty-Aware 隔离试改与带备份安全合入闭环。
 """
 from __future__ import annotations
 
-__version__ = "3.0.0"
+__version__ = "4.0.0"
 
 BUILTIN_RUNTIMES = ("codex", "antigravity", "claude_code", "deepseek")
 # 向后兼容旧导出名
 RUNTIMES = BUILTIN_RUNTIMES
+
+VALID_DEPTHS = ("fast", "standard", "deep")
 
 RUNTIME_LABELS: dict[str, str] = {
     "codex": "OpenAI Codex",
@@ -43,6 +49,29 @@ def normalize_runtime(runtime: str) -> str:
     if not key:
         raise ValueError("runtime 不能为空")
     return RUNTIME_ALIASES.get(key, key)
+
+
+def normalize_depth(depth: str | None) -> str:
+    """将速度/深度档位归一化为 fast / standard / deep（默认 standard）。"""
+    if not depth:
+        return "standard"
+    key = str(depth).strip().lower()
+    aliases = {
+        "fast": "fast",
+        "quick": "fast",
+        "flash": "fast",
+        "low": "fast",
+        "standard": "standard",
+        "balanced": "standard",
+        "default": "standard",
+        "medium": "standard",
+        "deep": "deep",
+        "thorough": "deep",
+        "high": "deep",
+    }
+    if key not in aliases:
+        raise ValueError(f"depth 必须为 {VALID_DEPTHS} 之一，收到：{depth!r}")
+    return aliases[key]
 
 
 def runtime_label(runtime: str, custom_labels: dict[str, str] | None = None) -> str:

@@ -1,11 +1,11 @@
-"""多引擎免额外中转安全驱动：OpenAI Codex、Google Antigravity、Anthropic Claude Code、DeepSeek Harness 及自定义 CLI。
+"""多引擎免额外中转安全驱动（v4 签名/模型缓存 + 三档推理路由）：OpenAI Codex、Google Antigravity、Anthropic Claude Code、DeepSeek Harness 及自定义 CLI。
 
-统一实现 HarnessDriver 协议（probe + invoke + 原生 resume_session_id 续聊）：
-- CodexBridgeDriver：复用本机 Codex CLI（exec / exec resume），原生 -s read-only / workspace-write 沙箱，支持附图与 Schema；
-- AgyBridgeDriver：复用本机 agy CLI（支持 --resume 续聊），校验 Apple Developer ID (EQHXZ8M8AV) 代码签名 + macOS S2 Seatbelt 沙箱；
-- ClaudeBridgeDriver：复用本机 Claude Code CLI（-p --output-format json --strict-mcp-config，支持 -r 续聊），配合 macOS S2 Seatbelt 禁写沙箱与只读工具白名单；
-- DshBridgeDriver：复用本机 DeepSeek Harness CLI（dsh --profile headless --json，原生 read-only / workspace-write 沙箱，支持 --session-id 续聊）；
-- CustomCliBridgeDriver：通过 ~/.local/share/threadline/harnesses.json 零代码接入任意未来 CLI 编程工具（自动套用 macOS S2 Seatbelt 与防递归硬锁）。
+统一实现 HarnessDriver 协议（probe + invoke + 原生 resume_session_id 续聊 + depth 三档路由）：
+- CodexBridgeDriver：复用本机 Codex CLI（exec / exec resume），支持 `-c model_reasoning_effort` 与 `--no-subagents` 分档提速；
+- AgyBridgeDriver：复用本机 agy CLI（支持 --resume 与 --effort 续聊/分档），Apple Developer ID (EQHXZ8M8AV) 按 (realpath, dev, ino, mtime_ns, size) 安全缓存核验 + macOS S2 Seatbelt；
+- ClaudeBridgeDriver：复用本机 Claude Code CLI（-p --output-format json --strict-mcp-config，支持 -r 续聊），auth 状态 TTL 缓存 + macOS S2 Seatbelt 禁写沙箱；
+- DshBridgeDriver：复用本机 DeepSeek Harness CLI（dsh --profile headless --json，原生 read-only / workspace-write 沙箱 + --session-id 续聊）；
+- CustomCliBridgeDriver：通过 ~/.local/share/threadline/harnesses.json 零代码接入任意未来 CLI（强制要求 macOS S2 Seatbelt，缺沙箱 fail-closed）。
 """
 from __future__ import annotations
 
@@ -19,16 +19,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
-from . import RUNTIME_LABELS
+from . import RUNTIME_LABELS, normalize_depth
 from .readers import can_decode_dsh_zstd
 from .config import (
     BRIDGE_DEPTH_ENV,
     BridgePaths,
     CustomHarnessSpec,
     SAFE_MODEL_SLUG_RE,
+    atomic_write_private_json,
     check_not_recursive,
     current_bridge_depth,
     load_custom_harness_specs,
@@ -45,13 +47,80 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$")
 
 _PREFERRED_AGY_MODELS = (
-    "gemini-4-neon-high",
     "gemini-4-carbon-high",
-    "gemini-4-carbon-medium",
     "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-carbon-medium",
     "claude-sonnet-5-5-high",
     "claude-opus-5-5-medium",
 )
+
+_AGY_MODELS_BY_DEPTH: dict[str, tuple[str, ...]] = {
+    "fast": (
+        "gemini-4-carbon-low",
+        "gemini-4-carbon-medium",
+        "gemini-4-neon-low",
+        "gemini-4-hydrogen-medium",
+        "claude-sonnet-5-5-low",
+        "gemini-4-carbon-high",
+        "gemini-4-neon-medium",
+    ),
+    "standard": (
+        "gemini-4-carbon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-carbon-medium",
+        "claude-sonnet-5-5-medium",
+        "gemini-4-neon-high",
+    ),
+    "deep": (
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "claude-opus-5-5-high",
+        "gemini-4-carbon-high",
+        "claude-sonnet-5-5-high",
+    ),
+}
+
+_EFFORT_BY_DEPTH: dict[str, str] = {
+    "fast": "low",
+    "standard": "medium",
+    "deep": "high",
+}
+
+_PROBE_LOCK = threading.Lock()
+# (realpath_str, dev, ino, mtime_ns, size) -> bool
+_CODESIGN_MEM_CACHE: dict[tuple[str, int, int, int, int], bool] = {}
+# (exe_str, mtime_ns) -> (ts, models_list)
+_AGY_MODELS_MEM_CACHE: dict[tuple[str, int], tuple[float, list[str]]] = {}
+# (exe_str, settings_mtime_ns) -> (ts, auth_bool)
+_CLAUDE_AUTH_MEM_CACHE: dict[tuple[str, int], tuple[float, bool]] = {}
+
+_MODELS_CACHE_TTL_SEC = 1800.0
+_MODELS_STALE_TTL_SEC = 86400.0
+_CLAUDE_AUTH_CACHE_TTL_SEC = 600.0
+
+
+def _load_disk_probe_cache(cache_file: Path | None) -> dict[str, Any]:
+    if cache_file is None:
+        return {}
+    try:
+        if not cache_file.is_file():
+            return {}
+        data = json.loads(cache_file.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_disk_probe_cache(cache_file: Path | None, updater) -> None:
+    if cache_file is None:
+        return
+    try:
+        data = _load_disk_probe_cache(cache_file)
+        updater(data)
+        atomic_write_private_json(cache_file, data)
+    except OSError:
+        pass
 
 
 class DriverInvocationError(RuntimeError):
@@ -129,7 +198,7 @@ def _validate_session_id(raw: str | None) -> str | None:
 
 
 def _append_json_contract(prompt: str, schema: dict[str, Any]) -> str:
-    schema_txt = json.dumps(schema, ensure_ascii=False)
+    schema_txt = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
     return (
         f"{prompt.rstrip()}\n\n"
         "【结构化输出硬性契约】\n"
@@ -238,7 +307,7 @@ def build_agy_seatbelt_policy(
 
 
 # ---------------------------------------------------------------------------
-# 1. OpenAI Codex CLI 驱动（支持原生 exec 与 exec resume 多轮续聊）
+# 1. OpenAI Codex CLI 驱动（支持原生 exec / exec resume + 三档 reasoning_effort）
 # ---------------------------------------------------------------------------
 
 def find_codex_executable(explicit: str | Path | None = None) -> Path | None:
@@ -264,7 +333,7 @@ def find_codex_executable(explicit: str | Path | None = None) -> Path | None:
 
 
 class CodexBridgeDriver:
-    """封装本机 Codex CLI exec / exec resume 通道。"""
+    """封装本机 Codex CLI exec / exec resume 通道（支持 fast / standard / deep 三档推理路由）。"""
 
     runtime = "codex"
     label = RUNTIME_LABELS["codex"]
@@ -277,6 +346,7 @@ class CodexBridgeDriver:
         "extra_read_dirs": True,
         "ro_sandbox": True,
         "rw_sandbox": True,
+        "effort_routing": True,
     }
 
     def __init__(self, paths: BridgePaths, *, executable: str | Path | None = None):
@@ -286,7 +356,8 @@ class CodexBridgeDriver:
     def executable(self) -> Path | None:
         return find_codex_executable(self._explicit_exe)
 
-    def probe(self) -> DriverStatus:
+    def probe(self, *, force_refresh: bool = False) -> DriverStatus:
+        del force_refresh
         exe = self.executable()
         default_model = read_codex_default_model(self.paths.codex_dir)
         if exe is None:
@@ -323,7 +394,7 @@ class CodexBridgeDriver:
             models=[default_model] if default_model else [],
             capabilities=dict(self.capabilities),
             hint=(
-                f"已检测到本机 Codex CLI（未做代码签名校验 · 检测到 auth.json · 支持 exec resume 续聊 · 默认模型：{default_model or '账号默认'}）"
+                f"已检测到本机 Codex CLI（检测到 auth.json · 支持 exec resume 续聊与三档推理路由 · 默认模型：{default_model or '账号默认'}）"
                 if auth_ok else
                 "已检测到 Codex CLI，但未找到本机 auth.json（未登录），暂不可调用。"
             ),
@@ -338,12 +409,14 @@ class CodexBridgeDriver:
         schema: dict[str, Any],
         sandbox: str,
         chosen_model: str | None,
+        depth: str,
         image_paths: tuple[Path, ...],
         persist_thread: bool,
         resume_id: str | None,
         timeout_sec: int,
     ) -> PeerRunResult:
         started = time.monotonic()
+        effort = _EFFORT_BY_DEPTH.get(depth, "medium")
         with tempfile.TemporaryDirectory(prefix="threadline-codex-") as tmp_str:
             tmp_dir = Path(tmp_str)
             schema_file = tmp_dir / "schema.json"
@@ -361,6 +434,8 @@ class CodexBridgeDriver:
                     "--ignore-user-config",
                     "--ignore-rules",
                     "-c", 'web_search="disabled"',
+                    "-c", 'approval_policy="never"',
+                    "-c", f'model_reasoning_effort="{effort}"',
                     "--json",
                     "--output-schema", str(schema_file),
                     "-o", str(last_msg_file),
@@ -382,10 +457,14 @@ class CodexBridgeDriver:
                     "--ignore-user-config",
                     "--ignore-rules",
                     "-c", 'web_search="disabled"',
+                    "-c", 'approval_policy="never"',
+                    "-c", f'model_reasoning_effort="{effort}"',
                     "--json",
                     "--output-schema", str(schema_file),
                     "-o", str(last_msg_file),
                 ]
+                if depth in ("fast", "standard"):
+                    argv.append("--no-subagents")
                 if not persist_thread:
                     argv.append("--ephemeral")
                 if chosen_model:
@@ -404,57 +483,133 @@ class CodexBridgeDriver:
             }
             _copy_proxy_env(env)
 
-            try:
-                proc = subprocess.run(
-                    argv,
-                    input=prompt.encode("utf-8"),
-                    cwd=str(workspace),
-                    env=env,
-                    capture_output=True,
-                    timeout=timeout_sec,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                raise DriverInvocationError("timeout", f"Codex 调用超过 {timeout_sec} 秒超时") from None
-            except OSError as exc:
-                raise DriverInvocationError("process_error", f"启动 Codex CLI 失败：{exc}") from None
-
-            duration_ms = int((time.monotonic() - started) * 1000)
-            stdout_text = proc.stdout.decode("utf-8", errors="replace")
-            stderr_text = proc.stderr.decode("utf-8", errors="replace")
-
             thread_id = resume_id or ""
             last_agent_text = ""
             evidence: list[dict[str, Any]] = []
-            for raw_line in stdout_text.splitlines():
-                raw_line = raw_line.strip()
-                if not raw_line.startswith("{"):
-                    continue
+            stdout_lines: list[str] = []
+            stderr_chunks: list[bytes] = []
+            turn_done = False
+
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=str(workspace),
+                    env=env,
+                )
+            except OSError as exc:
+                raise DriverInvocationError("process_error", f"启动 Codex CLI 失败：{exc}") from None
+
+            def _drain_stderr() -> None:
+                assert proc.stderr is not None
                 try:
-                    ev = json.loads(raw_line)
-                except ValueError:
-                    continue
-                etype = ev.get("type")
-                if etype == "thread.started" and ev.get("thread_id"):
-                    thread_id = str(ev["thread_id"])
-                elif etype == "item.completed":
-                    item = ev.get("item") or {}
-                    itype = item.get("type")
-                    if itype == "agent_message" and item.get("text"):
-                        last_agent_text = str(item["text"])
-                    elif itype in ("command_execution", "file_read", "file_change"):
-                        evidence.append({
-                            "type": itype,
-                            "detail": str(item.get("command") or item.get("path") or "")[:240],
-                            "exit_code": item.get("exit_code"),
-                        })
+                    stderr_chunks.append(proc.stderr.read())
+                except OSError:
+                    pass
+
+            err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            err_thread.start()
+
+            def _write_stdin() -> None:
+                assert proc.stdin is not None
+                try:
+                    proc.stdin.write(prompt.encode("utf-8"))
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+            in_thread = threading.Thread(target=_write_stdin, daemon=True)
+            in_thread.start()
+
+            deadline = started + timeout_sec
+            timed_out = threading.Event()
+
+            def _kill_on_timeout() -> None:
+                timed_out.set()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+            watchdog = threading.Timer(timeout_sec, _kill_on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
+
+            assert proc.stdout is not None
+            try:
+                while True:
+                    raw_bytes = proc.stdout.readline()
+                    if not raw_bytes:
+                        break
+                    raw_line = raw_bytes.decode("utf-8", errors="replace").strip()
+                    stdout_lines.append(raw_line)
+                    if not raw_line.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    etype = ev.get("type")
+                    if etype == "thread.started" and ev.get("thread_id"):
+                        thread_id = str(ev["thread_id"])
+                    elif etype == "item.completed":
+                        item = ev.get("item") or {}
+                        itype = item.get("type")
+                        if itype == "agent_message" and item.get("text"):
+                            last_agent_text = str(item["text"])
+                        elif itype in ("command_execution", "file_read", "file_change"):
+                            evidence.append({
+                                "type": itype,
+                                "detail": str(item.get("command") or item.get("path") or "")[:240],
+                                "exit_code": item.get("exit_code"),
+                            })
+                    elif etype in ("turn.completed", "turn.failed"):
+                        turn_done = True
+                        break
+            finally:
+                watchdog.cancel()
+                if timed_out.is_set():
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                elif turn_done and proc.poll() is None:
+                    # 收到 turn.completed 后最多等待 1.5s 优雅落盘退出，防止残留子守护拖死整轮
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                elif proc.poll() is None:
+                    rem = max(0.5, deadline - time.monotonic())
+                    try:
+                        proc.wait(timeout=rem)
+                    except subprocess.TimeoutExpired:
+                        timed_out.set()
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                err_thread.join(timeout=1.0)
+                in_thread.join(timeout=1.0)
+
+            if timed_out.is_set() and not turn_done:
+                raise DriverInvocationError("timeout", f"Codex 调用超过 {timeout_sec} 秒超时")
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            stdout_text = "\n".join(stdout_lines)
+            stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
 
             if last_msg_file.is_file():
                 file_txt = last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
                 if file_txt:
                     last_agent_text = file_txt
 
-            if proc.returncode != 0 and not last_agent_text:
+            if proc.returncode not in (0, None) and not last_agent_text:
                 raise DriverInvocationError(
                     "nonzero_exit",
                     f"Codex CLI 异常退出（code={proc.returncode}）",
@@ -482,6 +637,7 @@ class CodexBridgeDriver:
         schema: dict[str, Any],
         sandbox: str = "read-only",
         model: str | None = None,
+        depth: str = "standard",
         extra_read_paths: tuple[Path, ...] = (),
         image_paths: tuple[Path, ...] = (),
         persist_thread: bool = True,
@@ -490,6 +646,7 @@ class CodexBridgeDriver:
     ) -> PeerRunResult:
         del extra_read_paths
         check_not_recursive()
+        norm_depth = normalize_depth(depth)
         exe = self.executable()
         if exe is None:
             raise DriverInvocationError("provider_unavailable", "本机未找到可用的 Codex CLI")
@@ -510,6 +667,7 @@ class CodexBridgeDriver:
                     schema=schema,
                     sandbox=sandbox,
                     chosen_model=chosen_model,
+                    depth=norm_depth,
                     image_paths=image_paths,
                     persist_thread=persist_thread,
                     resume_id=valid_resume,
@@ -518,7 +676,6 @@ class CodexBridgeDriver:
             except DriverInvocationError as exc:
                 if exc.code == "timeout":
                     raise
-                # 原线程已归档或不可恢复时，自动平滑回退到新线程续接（上下文已由上层打包携带）
         return self._run_codex_once(
             exe,
             workspace=workspace,
@@ -526,6 +683,7 @@ class CodexBridgeDriver:
             schema=schema,
             sandbox=sandbox,
             chosen_model=chosen_model,
+            depth=norm_depth,
             image_paths=image_paths,
             persist_thread=persist_thread,
             resume_id=None,
@@ -534,7 +692,7 @@ class CodexBridgeDriver:
 
 
 # ---------------------------------------------------------------------------
-# 2. Google Antigravity CLI（agy）驱动 + Apple 签名核验 + S2 Seatbelt
+# 2. Google Antigravity CLI（agy）驱动 + (inode,mtime) 签名缓存 + S2 Seatbelt + --effort
 # ---------------------------------------------------------------------------
 
 def find_agy_executable(explicit: str | Path | None = None) -> Path | None:
@@ -556,9 +714,29 @@ def find_agy_executable(explicit: str | Path | None = None) -> Path | None:
     return None
 
 
-def verify_google_codesign(candidate: Path) -> bool:
+def verify_google_codesign(candidate: Path, *, cache_file: Path | None = None) -> bool:
+    """校验 Apple Google Developer ID (EQHXZ8M8AV) 签名；按二进制 (realpath, dev, ino, mtime_ns, size) 安全缓存防篡改。"""
     if sys.platform != "darwin" or not _CODESIGN_EXEC.is_file():
         return False
+    try:
+        resolved = candidate.resolve(strict=True)
+        st = resolved.stat()
+        sig_key = (str(resolved), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        sig_str = f"{resolved}|{st.st_dev}|{st.st_ino}|{st.st_mtime_ns}|{st.st_size}"
+    except OSError:
+        return False
+
+    with _PROBE_LOCK:
+        mem_hit = _CODESIGN_MEM_CACHE.get(sig_key)
+        if mem_hit is True:
+            return True
+    if cache_file is not None:
+        disk = _load_disk_probe_cache(cache_file)
+        if (disk.get("codesign") or {}).get(sig_str) is True:
+            with _PROBE_LOCK:
+                _CODESIGN_MEM_CACHE[sig_key] = True
+            return True
+
     requirement = (
         'anchor apple generic and (identifier "cli" or identifier "agy")'
         ' and certificate 1[field.1.2.840.113635.100.6.2.6] exists'
@@ -568,7 +746,7 @@ def verify_google_codesign(candidate: Path) -> bool:
     try:
         res = subprocess.run(
             [str(_CODESIGN_EXEC), "--verify", "--strict", "--all-architectures",
-             "--test-requirement", f"={requirement}", "--", str(candidate)],
+             "--test-requirement", f"={requirement}", "--", str(resolved)],
             env={"PATH": "/usr/bin:/bin"},
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -576,9 +754,15 @@ def verify_google_codesign(candidate: Path) -> bool:
             timeout=8,
             check=False,
         )
-        return res.returncode == 0
+        ok = res.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return False
+        ok = False
+
+    if ok:
+        with _PROBE_LOCK:
+            _CODESIGN_MEM_CACHE[sig_key] = True
+        _save_disk_probe_cache(cache_file, lambda d: d.setdefault("codesign", {}).__setitem__(sig_str, True))
+    return ok
 
 
 def parse_agy_models(raw_output: str) -> list[str]:
@@ -599,7 +783,7 @@ def parse_agy_models(raw_output: str) -> list[str]:
 
 
 class AgyBridgeDriver:
-    """封装本机 Google Antigravity CLI（支持 --resume 续聊、签名核验与 S2 Seatbelt 沙箱）。"""
+    """封装本机 Google Antigravity CLI（支持 --resume、--effort 分档、签名/模型安全缓存与 S2 Seatbelt）。"""
 
     runtime = "antigravity"
     label = RUNTIME_LABELS["antigravity"]
@@ -612,6 +796,7 @@ class AgyBridgeDriver:
         "extra_read_dirs": True,
         "ro_sandbox": True,
         "rw_sandbox": True,
+        "effort_routing": True,
     }
 
     def __init__(
@@ -628,7 +813,40 @@ class AgyBridgeDriver:
     def executable(self) -> Path | None:
         return find_agy_executable(self._explicit_exe)
 
-    def discover_models(self, exe: Path) -> list[str]:
+    def discover_models(self, exe: Path, *, force_refresh: bool = False) -> list[str]:
+        try:
+            resolved = exe.resolve(strict=True)
+            mtime_ns = resolved.stat().st_mtime_ns
+        except OSError:
+            resolved = exe
+            mtime_ns = 0
+        mem_key = (str(resolved), mtime_ns)
+        disk_key = f"{resolved}|{mtime_ns}"
+        now = time.time()
+
+        if not force_refresh:
+            with _PROBE_LOCK:
+                hit = _AGY_MODELS_MEM_CACHE.get(mem_key)
+                if hit is not None and (now - hit[0]) < _MODELS_CACHE_TTL_SEC:
+                    return list(hit[1])
+            disk = _load_disk_probe_cache(self.paths.probe_cache_file)
+            d_hit = (disk.get("agy_models") or {}).get(disk_key)
+            if isinstance(d_hit, dict):
+                age = now - float(d_hit.get("ts") or 0.0)
+                models = [str(m) for m in (d_hit.get("models") or []) if isinstance(m, str)]
+                if models and age < _MODELS_STALE_TTL_SEC:
+                    with _PROBE_LOCK:
+                        _AGY_MODELS_MEM_CACHE[mem_key] = (float(d_hit["ts"]), models)
+                    if age >= _MODELS_CACHE_TTL_SEC:
+                        # Stale-while-revalidate：毫秒返回旧缓存，后台静默刷新最新模型列表
+                        threading.Thread(
+                            target=self.discover_models,
+                            args=(exe,),
+                            kwargs={"force_refresh": True},
+                            daemon=True,
+                        ).start()
+                    return list(models)
+
         try:
             res = subprocess.run(
                 [str(exe), "models"],
@@ -638,18 +856,30 @@ class AgyBridgeDriver:
                 check=False,
             )
             if res.returncode == 0:
-                return parse_agy_models(res.stdout)
+                models = parse_agy_models(res.stdout)
+                if models:
+                    with _PROBE_LOCK:
+                        _AGY_MODELS_MEM_CACHE[mem_key] = (now, models)
+                    _save_disk_probe_cache(
+                        self.paths.probe_cache_file,
+                        lambda d: d.setdefault("agy_models", {}).__setitem__(disk_key, {"ts": now, "models": models}),
+                    )
+                return models
         except (OSError, subprocess.SubprocessError):
             pass
         return []
 
-    def _pick_default_model(self, models: list[str]) -> str | None:
+    def _pick_default_model(self, models: list[str], *, depth: str = "standard") -> str | None:
+        prefs = _AGY_MODELS_BY_DEPTH.get(depth, _PREFERRED_AGY_MODELS)
+        for pref in prefs:
+            if pref in models:
+                return pref
         for pref in _PREFERRED_AGY_MODELS:
             if pref in models:
                 return pref
         return models[0] if models else None
 
-    def probe(self) -> DriverStatus:
+    def probe(self, *, force_refresh: bool = False) -> DriverStatus:
         exe = self.executable()
         if exe is None:
             return DriverStatus(
@@ -667,7 +897,7 @@ class AgyBridgeDriver:
                 capabilities=dict(self.capabilities),
                 hint="未检测到本机 Antigravity CLI（agy），请检查安装路径或 THREADLINE_ANTIGRAVITY_EXECUTABLE。",
             )
-        signed = True if self._skip_codesign else verify_google_codesign(exe)
+        signed = True if self._skip_codesign else verify_google_codesign(exe, cache_file=self.paths.probe_cache_file)
         if not signed:
             return DriverStatus(
                 runtime=self.runtime,
@@ -684,8 +914,8 @@ class AgyBridgeDriver:
                 capabilities=dict(self.capabilities),
                 hint="Antigravity CLI 未通过 Apple Google Team ID (EQHXZ8M8AV) 代码签名核验，已拒绝执行。",
             )
-        models = self.discover_models(exe)
-        default_model = self._pick_default_model(models)
+        models = self.discover_models(exe, force_refresh=force_refresh)
+        default_model = self._pick_default_model(models, depth="standard")
         seatbelt_ok = self._skip_codesign or (sys.platform == "darwin" and _SANDBOX_EXEC.is_file())
         return DriverStatus(
             runtime=self.runtime,
@@ -695,13 +925,13 @@ class AgyBridgeDriver:
             executable=str(exe),
             signed_verified=True,
             auth_detected=bool(models),
-            model_discovery="live_cli_models",
+            model_discovery="cached_cli_models",
             sandbox_strategy="single_seatbelt",
             default_model=default_model,
             models=models,
             capabilities=dict(self.capabilities),
             hint=(
-                f"已连接本机 Antigravity CLI（Apple 签名通过 · 实时枚举 {len(models)} 个可用模型 · 支持 --resume 续聊 · S2 Seatbelt 强制沙箱）"
+                f"已连接本机 Antigravity CLI（Apple 签名通过 · {len(models)} 个可用模型 · 支持 --resume 与 --effort 三档路由 · S2 Seatbelt）"
                 if (models and seatbelt_ok) else
                 "缺少 macOS sandbox-exec（Seatbelt 不可用），已禁止无沙箱调用。" if not seatbelt_ok else
                 "已找到签名的 agy CLI，但未读到可用模型，请确认 Antigravity 登录状态。"
@@ -717,12 +947,14 @@ class AgyBridgeDriver:
         schema: dict[str, Any],
         sandbox: str,
         chosen_model: str,
+        depth: str,
         extra_read_paths: tuple[Path, ...],
         image_paths: tuple[Path, ...],
         resume_id: str | None,
         timeout_sec: int,
     ) -> PeerRunResult:
         started = time.monotonic()
+        effort = _EFFORT_BY_DEPTH.get(depth, "medium")
         with tempfile.TemporaryDirectory(prefix="threadline-agy-", dir="/private/tmp") as tmp_str:
             staging = Path(tmp_str).resolve()
             settings_path = staging / "settings.json"
@@ -775,6 +1007,7 @@ class AgyBridgeDriver:
                 "--settings", str(settings_path),
                 "--disable-slash-commands",
                 "--model", chosen_model,
+                "--effort", effort,
                 "--print=",
                 "--input-format", "stream-json",
                 "--output-format", "stream-json",
@@ -882,6 +1115,7 @@ class AgyBridgeDriver:
         schema: dict[str, Any],
         sandbox: str = "read-only",
         model: str | None = None,
+        depth: str = "standard",
         extra_read_paths: tuple[Path, ...] = (),
         image_paths: tuple[Path, ...] = (),
         persist_thread: bool = True,
@@ -890,10 +1124,11 @@ class AgyBridgeDriver:
     ) -> PeerRunResult:
         del persist_thread
         check_not_recursive()
+        norm_depth = normalize_depth(depth)
         exe = self.executable()
         if exe is None:
             raise DriverInvocationError("provider_unavailable", "本机未找到可用的 Antigravity CLI")
-        if not self._skip_codesign and not verify_google_codesign(exe):
+        if not self._skip_codesign and not verify_google_codesign(exe, cache_file=self.paths.probe_cache_file):
             raise DriverInvocationError("codesign_failed", "Antigravity CLI 代码签名核验失败")
         if sandbox not in ("read-only", "workspace-write"):
             raise DriverInvocationError("invalid_sandbox", f"不支持的沙箱模式：{sandbox}")
@@ -901,7 +1136,7 @@ class AgyBridgeDriver:
         chosen_model = model
         if not chosen_model:
             models = self.discover_models(exe)
-            chosen_model = self._pick_default_model(models) or "gemini-4-carbon-high"
+            chosen_model = self._pick_default_model(models, depth=norm_depth) or "gemini-4-carbon-high"
         if not SAFE_MODEL_SLUG_RE.fullmatch(chosen_model):
             raise DriverInvocationError("invalid_model", f"非法模型名：{chosen_model}")
 
@@ -920,6 +1155,7 @@ class AgyBridgeDriver:
                     schema=schema,
                     sandbox=sandbox,
                     chosen_model=chosen_model,
+                    depth=norm_depth,
                     extra_read_paths=extra_read_paths,
                     image_paths=image_paths,
                     resume_id=valid_resume,
@@ -935,6 +1171,7 @@ class AgyBridgeDriver:
             schema=schema,
             sandbox=sandbox,
             chosen_model=chosen_model,
+            depth=norm_depth,
             extra_read_paths=extra_read_paths,
             image_paths=image_paths,
             resume_id=None,
@@ -943,7 +1180,7 @@ class AgyBridgeDriver:
 
 
 # ---------------------------------------------------------------------------
-# 3. Anthropic Claude Code CLI 驱动 + S2 Seatbelt 禁写沙箱
+# 3. Anthropic Claude Code CLI 驱动 + S2 Seatbelt 禁写沙箱 + Auth TTL 缓存
 # ---------------------------------------------------------------------------
 
 def find_claude_executable(explicit: str | Path | None = None) -> Path | None:
@@ -996,19 +1233,38 @@ class ClaudeBridgeDriver:
     def executable(self) -> Path | None:
         return find_claude_executable(self._explicit_exe)
 
-    def _detect_auth(self, exe: Path) -> bool:
+    def _detect_auth(self, exe: Path, *, force_refresh: bool = False) -> bool:
         if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
             return True
-        # 只检查 settings.json 是否存在 env 认证键名，绝不读取键值本身
         cfg = self.paths.claude_dir / "settings.json"
+        cfg_mtime = 0
         try:
             if cfg.is_file():
+                cfg_mtime = cfg.stat().st_mtime_ns
                 data = json.loads(cfg.read_text(encoding="utf-8", errors="replace"))
                 env_map = data.get("env") if isinstance(data, dict) else None
                 if isinstance(env_map, dict) and (env_map.get("ANTHROPIC_AUTH_TOKEN") or env_map.get("ANTHROPIC_API_KEY")):
                     return True
         except (OSError, ValueError):
             pass
+
+        cache_key = (str(exe), cfg_mtime)
+        disk_key = f"{exe}|{cfg_mtime}"
+        now = time.time()
+        if not force_refresh:
+            with _PROBE_LOCK:
+                hit = _CLAUDE_AUTH_MEM_CACHE.get(cache_key)
+                if hit is not None and (now - hit[0]) < _CLAUDE_AUTH_CACHE_TTL_SEC:
+                    return hit[1]
+            disk = _load_disk_probe_cache(self.paths.probe_cache_file)
+            d_hit = (disk.get("claude_auth") or {}).get(disk_key)
+            if isinstance(d_hit, dict) and (now - float(d_hit.get("ts") or 0.0)) < _CLAUDE_AUTH_CACHE_TTL_SEC:
+                ok = bool(d_hit.get("ok"))
+                with _PROBE_LOCK:
+                    _CLAUDE_AUTH_MEM_CACHE[cache_key] = (float(d_hit["ts"]), ok)
+                return ok
+
+        ok = False
         try:
             res = subprocess.run(
                 [str(exe), "auth", "status"],
@@ -1019,12 +1275,19 @@ class ClaudeBridgeDriver:
                 check=False,
             )
             if res.returncode == 0 and '"loggedIn":true' in res.stdout.replace(" ", ""):
-                return True
+                ok = True
         except (OSError, subprocess.SubprocessError):
-            pass
-        return False
+            ok = False
 
-    def probe(self) -> DriverStatus:
+        with _PROBE_LOCK:
+            _CLAUDE_AUTH_MEM_CACHE[cache_key] = (now, ok)
+        _save_disk_probe_cache(
+            self.paths.probe_cache_file,
+            lambda d: d.setdefault("claude_auth", {}).__setitem__(disk_key, {"ts": now, "ok": ok}),
+        )
+        return ok
+
+    def probe(self, *, force_refresh: bool = False) -> DriverStatus:
         exe = self.executable()
         default_model = read_claude_default_model(self.paths.claude_dir)
         if exe is None:
@@ -1043,7 +1306,7 @@ class ClaudeBridgeDriver:
                 capabilities=dict(self.capabilities),
                 hint="未检测到本机 Claude Code CLI（claude），安装后即可自动接入多端总线。",
             )
-        auth_ok = self._detect_auth(exe)
+        auth_ok = self._detect_auth(exe, force_refresh=force_refresh)
         seatbelt_ok = self._skip_sandbox or (sys.platform == "darwin" and _SANDBOX_EXEC.is_file())
         return DriverStatus(
             runtime=self.runtime,
@@ -1209,6 +1472,7 @@ class ClaudeBridgeDriver:
         schema: dict[str, Any],
         sandbox: str = "read-only",
         model: str | None = None,
+        depth: str = "standard",
         extra_read_paths: tuple[Path, ...] = (),
         image_paths: tuple[Path, ...] = (),
         persist_thread: bool = True,
@@ -1217,13 +1481,17 @@ class ClaudeBridgeDriver:
     ) -> PeerRunResult:
         del persist_thread
         check_not_recursive()
+        norm_depth = normalize_depth(depth)
         exe = self.executable()
         if exe is None:
             raise DriverInvocationError("provider_unavailable", "本机未找到可用的 Claude Code CLI")
         if sandbox not in ("read-only", "workspace-write"):
             raise DriverInvocationError("invalid_sandbox", f"不支持的沙箱模式：{sandbox}")
-        if model and not SAFE_MODEL_SLUG_RE.fullmatch(model):
-            raise DriverInvocationError("invalid_model", f"非法模型名：{model}")
+        chosen_model = model
+        if not chosen_model and norm_depth == "fast" and not read_claude_default_model(self.paths.claude_dir):
+            chosen_model = "sonnet"
+        if chosen_model and not SAFE_MODEL_SLUG_RE.fullmatch(chosen_model):
+            raise DriverInvocationError("invalid_model", f"非法模型名：{chosen_model}")
 
         full_prompt = _append_json_contract(prompt, schema)
         if image_paths:
@@ -1238,7 +1506,7 @@ class ClaudeBridgeDriver:
                     workspace=workspace,
                     full_prompt=full_prompt,
                     sandbox=sandbox,
-                    chosen_model=model,
+                    chosen_model=chosen_model,
                     extra_read_paths=extra_read_paths,
                     image_paths=image_paths,
                     resume_id=valid_resume,
@@ -1252,7 +1520,7 @@ class ClaudeBridgeDriver:
             workspace=workspace,
             full_prompt=full_prompt,
             sandbox=sandbox,
-            chosen_model=model,
+            chosen_model=chosen_model,
             extra_read_paths=extra_read_paths,
             image_paths=image_paths,
             resume_id=None,
@@ -1316,7 +1584,6 @@ class DshBridgeDriver:
     def _detect_headless_auth(self) -> bool:
         if os.environ.get("DEEPSEEK_API_KEY"):
             return True
-        # 只做布尔存在性判断（检查 .credentials.yaml records 中是否实际落盘了 deepseek-official / llm-deepseek 凭据条目）
         cred_file = self.paths.dsh_dir / ".credentials.yaml"
         try:
             if cred_file.is_file():
@@ -1327,7 +1594,8 @@ class DshBridgeDriver:
             pass
         return False
 
-    def probe(self) -> DriverStatus:
+    def probe(self, *, force_refresh: bool = False) -> DriverStatus:
+        del force_refresh
         exe = self.executable()
         zstd_ok = can_decode_dsh_zstd(self.paths.home)
         caps = {**self.capabilities, "zstd_session_read": zstd_ok}
@@ -1478,13 +1746,14 @@ class DshBridgeDriver:
         schema: dict[str, Any],
         sandbox: str = "read-only",
         model: str | None = None,
+        depth: str = "standard",
         extra_read_paths: tuple[Path, ...] = (),
         image_paths: tuple[Path, ...] = (),
         persist_thread: bool = True,
         resume_session_id: str | None = None,
         timeout_sec: int = 180,
     ) -> PeerRunResult:
-        del persist_thread
+        del persist_thread, depth
         check_not_recursive()
         exe = self.executable()
         if exe is None:
@@ -1579,7 +1848,8 @@ class CustomCliBridgeDriver:
     def _sandbox_ready(self) -> bool:
         return self._skip_sandbox or (sys.platform == "darwin" and _SANDBOX_EXEC.is_file())
 
-    def probe(self) -> DriverStatus:
+    def probe(self, *, force_refresh: bool = False) -> DriverStatus:
+        del force_refresh
         exe = self.executable()
         seatbelt_ok = self._sandbox_ready()
         if exe is None:
@@ -1626,13 +1896,14 @@ class CustomCliBridgeDriver:
         schema: dict[str, Any],
         sandbox: str = "read-only",
         model: str | None = None,
+        depth: str = "standard",
         extra_read_paths: tuple[Path, ...] = (),
         image_paths: tuple[Path, ...] = (),
         persist_thread: bool = True,
         resume_session_id: str | None = None,
         timeout_sec: int = 180,
     ) -> PeerRunResult:
-        del persist_thread
+        del persist_thread, depth
         check_not_recursive()
         exe = self.executable()
         if exe is None:
@@ -1789,7 +2060,6 @@ def _parse_json_reply(text: str) -> dict[str, Any]:
                 return parsed
         except ValueError:
             pass
-    # 尝试提取首个平衡大括号对象
     first = cleaned.find("{")
     last = cleaned.rfind("}")
     if first != -1 and last > first:

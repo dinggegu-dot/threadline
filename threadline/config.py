@@ -1,4 +1,4 @@
-"""路径解析、隐私脱敏、安全边界、四引擎探测与声明式自定义引擎配置（仅使用 Python 标准库）。"""
+"""路径解析、隐私脱敏、安全边界、四引擎探测、缓存工具与声明式自定义引擎配置（仅使用 Python 标准库）。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,6 +8,8 @@ from pathlib import Path
 import pwd
 import re
 import stat
+import tempfile
+import time
 from typing import Any, Iterable
 
 
@@ -51,6 +53,76 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 SAFE_MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
 SAFE_HARNESS_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+SAFE_ALIAS_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$")
+
+# 极短 TTL 的进程内 Git 根目录缓存，既消除循环内重复 stat 又避免目录变更陈旧
+_GIT_ROOT_CACHE: dict[str, tuple[float, Path | None]] = {}
+_GIT_ROOT_CACHE_TTL = 2.0
+
+
+def fast_git_root(path: Path) -> Path | None:
+    """零子进程开销定位给定路径最近的 Git 仓库根（支持常规 .git 目录与 worktree/submodule .git 文件）。"""
+    key = str(path)
+    now = time.monotonic()
+    hit = _GIT_ROOT_CACHE.get(key)
+    if hit is not None and (now - hit[0]) < _GIT_ROOT_CACHE_TTL:
+        return hit[1]
+    try:
+        cur = path if path.is_dir() else path.parent
+    except OSError:
+        return None
+    found: Path | None = None
+    for cand in (cur, *cur.parents):
+        try:
+            if (cand / ".git").exists():
+                found = cand
+                break
+        except OSError:
+            break
+    if len(_GIT_ROOT_CACHE) > 2048:
+        _GIT_ROOT_CACHE.clear()
+    _GIT_ROOT_CACHE[key] = (now, found)
+    return found
+
+
+def clear_git_root_cache() -> None:
+    _GIT_ROOT_CACHE.clear()
+
+
+def canonical_project_key(path: Path) -> str:
+    """计算规范化项目主键：同属一个 Git 仓库的所有子目录映射为仓库根路径，独立子仓或非 Git 目录保持自身解析路径。"""
+    resolved = path.expanduser().resolve()
+    groot = fast_git_root(resolved)
+    return str(groot.resolve()) if groot is not None else str(resolved)
+
+
+def atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
+    """以原子替换与严格 0600 权限写入本机私有 JSON 缓存文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".tl-tmp-", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, data)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    finally:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def owner_home() -> Path:
@@ -78,6 +150,8 @@ class BridgePaths:
     ledger_db: Path
     worktrees_dir: Path
     custom_harnesses_file: Path
+    probe_cache_file: Path
+    backups_dir: Path
 
     @classmethod
     def detect(
@@ -119,6 +193,8 @@ class BridgePaths:
             ledger_db=l_dir / "ledger.sqlite",
             worktrees_dir=l_dir / "worktrees",
             custom_harnesses_file=h_file,
+            probe_cache_file=l_dir / "probe_cache.json",
+            backups_dir=l_dir / "backups",
         )
 
 
