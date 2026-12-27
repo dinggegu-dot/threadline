@@ -84,13 +84,25 @@ def _kill_process_group(proc: subprocess.Popen[Any] | None) -> None:
     if pgid <= 1 or pgid == os.getpgrp():
         raise RuntimeError("预览进程未处于独立进程组")
     try:
-        os.killpg(pgid, signal.SIGTERM)
-        deadline = time.monotonic() + 0.5
-        while time.monotonic() < deadline:
-            proc.poll()
-            os.killpg(pgid, 0)
-            time.sleep(0.025)
-        os.killpg(pgid, signal.SIGKILL)
+        for sig, grace in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 0.25)):
+            deadline = time.monotonic() + grace
+            sent = False
+            while True:
+                proc.poll()
+                try:
+                    if not sent:
+                        os.killpg(pgid, sig)
+                        sent = True
+                    os.killpg(pgid, 0)
+                except PermissionError:
+                    # macOS 回收退出中的子进程时，组探测可能短暂返回 EPERM。
+                    # 仅在本轮宽限期内复查，持续权限错误仍需报告。
+                    if time.monotonic() >= deadline:
+                        raise
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.025)
+        raise TimeoutError("预览进程组未在清理期限内退出")
     except ProcessLookupError:
         pass
     finally:

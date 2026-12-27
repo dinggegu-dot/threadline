@@ -122,3 +122,15 @@ class ProbeBoundsTest(unittest.TestCase):
         self.assertEqual(kw["stdout"], subprocess.DEVNULL)
         self.assertFalse(Path(kw["env"]["HOME"]).exists())
         cleanup.assert_called_once_with(start.return_value)
+
+    def test_teardown_retries_transient_permission_error_only(self):
+        proc = mock.Mock(pid=4321000)
+        with mock.patch.object(os, "killpg", side_effect=[None, PermissionError(), ProcessLookupError()]) as kill:
+            probe._kill_process_group(proc)
+        self.assertEqual(kill.call_args_list, [mock.call(proc.pid, signal.SIGTERM),
+                                               mock.call(proc.pid, 0), mock.call(proc.pid, 0)])
+        proc.wait.assert_called_once()
+        with mock.patch.object(os, "killpg", side_effect=PermissionError()), \
+                mock.patch.object(time, "monotonic", side_effect=[1.0, 2.0]):
+            with self.assertRaises(PermissionError):
+                probe._kill_process_group(proc)
