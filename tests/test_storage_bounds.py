@@ -142,6 +142,23 @@ class StorageBounds(unittest.TestCase):
             self.apply(verify_cmds=["true"])
         self.assertEqual((self.ws / "a").read_text(), "manual")
 
+    def test_unittest_duration_does_not_change_failure_signature(self):
+        self.prepare()
+
+        def verify(elapsed, assertion):
+            output = (
+                f"AssertionError: {assertion}\n" + "-" * 70
+                + f"\nRan 1 test in {elapsed}s\n\nFAILED (failures=1)\n"
+            )
+            with patch.object(sb, "_run_bounded", return_value=(1, output)):
+                report = sb.run_isolated_verify_cmds(self.box, ["python3 -B -m unittest"], home=self.root)
+            self.assertIn(f"in {elapsed}s", report["results"][0]["output_tail"])
+            return report["error_signature"]
+
+        first = verify("0.000", "-1 != 6")
+        self.assertEqual(first, verify("0.001", "-1 != 6"))
+        self.assertNotEqual(first, verify("0.001", "5 != 6"))
+
     def test_missing_seatbelt_fails_closed_and_output_is_bounded(self):
         self.prepare()
         with patch.object(sb, "_SANDBOX_EXEC", self.root / "missing"), self.assertRaises(RuntimeError):
