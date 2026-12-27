@@ -1,4 +1,4 @@
-"""路径解析、隐私脱敏、安全边界、四引擎探测与声明式自定义引擎配置（仅使用 Python 标准库）。"""
+"""路径解析、隐私脱敏、安全边界、四引擎探测、缓存工具与声明式自定义引擎配置（仅使用 Python 标准库）。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,6 +8,8 @@ from pathlib import Path
 import pwd
 import re
 import stat
+import tempfile
+import time
 from typing import Any, Iterable
 
 
@@ -51,6 +53,77 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 SAFE_MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
 SAFE_HARNESS_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+SAFE_ALIAS_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$")
+
+# 极短 TTL 的进程内 Git 根目录缓存，既消除循环内重复 stat 又避免目录变更陈旧
+_GIT_ROOT_CACHE: dict[str, tuple[float, Path | None]] = {}
+_GIT_ROOT_CACHE_TTL = 2.0
+
+
+def fast_git_root(path: Path) -> Path | None:
+    """零子进程开销定位给定路径最近的 Git 仓库根（支持常规 .git 目录与 worktree/submodule .git 文件）。"""
+    key = str(path)
+    now = time.monotonic()
+    hit = _GIT_ROOT_CACHE.get(key)
+    if hit is not None and (now - hit[0]) < _GIT_ROOT_CACHE_TTL:
+        return hit[1]
+    try:
+        cur = path if path.is_dir() else path.parent
+    except OSError:
+        return None
+    found: Path | None = None
+    for cand in (cur, *cur.parents):
+        try:
+            if (cand / ".git").exists():
+                found = cand
+                break
+        except OSError:
+            break
+    if len(_GIT_ROOT_CACHE) > 2048:
+        _GIT_ROOT_CACHE.clear()
+    _GIT_ROOT_CACHE[key] = (now, found)
+    return found
+
+
+def clear_git_root_cache() -> None:
+    _GIT_ROOT_CACHE.clear()
+
+
+def canonical_project_key(path: Path) -> str:
+    """计算规范化项目主键：同属一个 Git 仓库的所有子目录映射为仓库根路径，独立子仓或非 Git 目录保持自身解析路径。"""
+    resolved = path.expanduser().resolve()
+    groot = fast_git_root(resolved)
+    return str(groot.resolve()) if groot is not None else str(resolved)
+
+
+def atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
+    """以原子替换与严格 0600 权限写入本机私有 JSON 缓存文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".tl-tmp-", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(data)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    finally:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def owner_home() -> Path:
@@ -78,6 +151,9 @@ class BridgePaths:
     ledger_db: Path
     worktrees_dir: Path
     custom_harnesses_file: Path
+    probe_cache_file: Path
+    backups_dir: Path
+    runs_dir: Path = Path("/tmp")
 
     @classmethod
     def detect(
@@ -119,6 +195,9 @@ class BridgePaths:
             ledger_db=l_dir / "ledger.sqlite",
             worktrees_dir=l_dir / "worktrees",
             custom_harnesses_file=h_file,
+            probe_cache_file=l_dir / "probe_cache.json",
+            backups_dir=l_dir / "backups",
+            runs_dir=l_dir / "runs",
         )
 
 
@@ -368,3 +447,114 @@ def trusted_executable(candidate: Path) -> Path | None:
     if parent_info.st_uid not in (0, os.getuid()) or (parent_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
         return None
     return resolved
+
+
+# ---------------------------------------------------------------------------
+# v5 实时 AGENTS.md 硬约束摘要与父工作区嵌套子 Git 仓发现
+# ---------------------------------------------------------------------------
+
+_AGENTS_DIGEST_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_SKIP_CHILD_SCAN_DIRS = frozenset({
+    ".git", "node_modules", "__pycache__", ".venv", "venv", ".next", "dist", "build", ".cache", ".pytest_cache",
+})
+
+
+def extract_live_agents_digest(
+    workspace: Path,
+    *,
+    home: Path | None = None,
+    max_chars: int = 3000,
+) -> dict[str, Any] | None:
+    """按文件指纹零配置读取当前工作区（或所属 Git 根）最新的 AGENTS.md / CLAUDE.md 硬约束摘要。"""
+    ws_resolved = workspace.expanduser().resolve()
+    git_root = fast_git_root(ws_resolved)
+    candidates: list[Path] = []
+    for base in ([ws_resolved, git_root] if git_root and git_root != ws_resolved else [ws_resolved]):
+        if base is None:
+            continue
+        for fname in ("AGENTS.md", "CLAUDE.md"):
+            fp = base / fname
+            if fp not in candidates:
+                candidates.append(fp)
+
+    chosen: Path | None = None
+    for fp in candidates:
+        try:
+            if fp.is_file() and not fp.is_symlink() and not is_forbidden_path(fp, home=home):
+                chosen = fp
+                break
+        except OSError:
+            continue
+    if chosen is None:
+        return None
+
+    try:
+        st = chosen.stat()
+        raw_bytes = chosen.read_bytes()
+    except OSError:
+        return None
+
+    cache_key = str(chosen)
+    hit = _AGENTS_DIGEST_CACHE.get(cache_key)
+    if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size and len(hit[2].get("excerpt", "")) <= max_chars + 80:
+        return dict(hit[2])
+
+    import hashlib
+
+    sha16 = hashlib.sha256(raw_bytes).hexdigest()[:16]
+    raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
+    safe_text, _ = redact_secrets(raw_text)
+    if len(safe_text) > max_chars:
+        excerpt = safe_text[:max_chars].rstrip() + f"\n...[已截断，原文件共 {len(raw_text)} 字]..."
+    else:
+        excerpt = safe_text
+
+    payload = {
+        "path": str(chosen),
+        "name": chosen.name,
+        "sha256": sha16,
+        "bytes": st.st_size,
+        "excerpt": excerpt,
+    }
+    if len(_AGENTS_DIGEST_CACHE) > 256:
+        _AGENTS_DIGEST_CACHE.clear()
+    _AGENTS_DIGEST_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, payload)
+    return dict(payload)
+
+
+def discover_child_git_repos(
+    workspace: Path,
+    *,
+    home: Path | None = None,
+    max_depth: int = 3,
+    max_children: int = 10,
+) -> list[Path]:
+    """扫描父工作区下直接嵌套的独立子 Git 仓库（仅用于只读状态脉冲展示，绝不越界放宽写隔离）。"""
+    ws_resolved = workspace.expanduser().resolve()
+    ws_git = fast_git_root(ws_resolved)
+    found: list[Path] = []
+    base_parts = len(ws_resolved.parts)
+
+    for dirpath, dirnames, _ in os.walk(ws_resolved):
+        cur = Path(dirpath)
+        depth = len(cur.parts) - base_parts
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in _SKIP_CHILD_SCAN_DIRS and not d.startswith(".") and not d.startswith(".venv")
+        )
+        if depth > 0 and (cur / ".git").exists():
+            try:
+                rp = cur.resolve()
+            except OSError:
+                dirnames[:] = []
+                continue
+            if rp != ws_git and not is_forbidden_path(rp, home=home):
+                found.append(rp)
+            # 命中子 Git 仓后不再深入其内部子目录
+            dirnames[:] = []
+            if len(found) >= max_children:
+                break
+            continue
+        if depth >= max_depth:
+            dirnames[:] = []
+    return found

@@ -1,4 +1,4 @@
-"""Threadline 通用多软件 MCP stdio 服务器（原生支持 Antigravity、Codex、Claude Code、DeepSeek Harness 及自定义宿主）。
+"""Threadline v4 通用多软件 MCP stdio 服务器（12 项标准工具 · 紧凑 JSON · 向后兼容 v3）。
 
 启动方式示例：
   python3 -B -m threadline.mcp_server --runtime antigravity
@@ -13,7 +13,7 @@ import json
 import sys
 from typing import Any
 
-from . import __version__, normalize_runtime
+from . import VALID_DEPTHS, VALID_OUTPUT_MODES, __version__, normalize_runtime
 from .config import BridgePaths
 from .drivers import DriverInvocationError
 from .ledger import VALID_PIN_CATEGORIES
@@ -49,225 +49,317 @@ def _tool_spec(
 
 
 def build_tools(registered_runtimes: tuple[str, ...] = ("codex", "antigravity", "claude_code", "deepseek")) -> list[dict[str, Any]]:
-    rt_csv = ", ".join(registered_runtimes)
+    rt_csv = "/".join(registered_runtimes)
+    ws_prop = {"type": "string", "minLength": 1, "description": "工作区路径或别名(省略取当前目录)"}
+    depth_prop = {"type": "string", "enum": list(VALID_DEPTHS)}
+    str_arr = {"type": "array", "items": {"type": "string", "minLength": 1}}
+    str_opt = {"type": "string", "minLength": 1}
+    bool_opt = {"type": "boolean"}
+    tmo_180 = {"type": "integer", "minimum": 15, "maximum": 600}
+    tmo_240 = {"type": "integer", "minimum": 15, "maximum": 600}
     return [
         _tool_spec(
             "bridge_status",
-            f"纯本地只读：探测本机全部已注册 AI 编程软件（{rt_csv}）的安装、认证、沙箱能力与模型列表，并展示关联目录组、置顶共识数、未读收件箱与各软件最新会话时间线。",
-            {
-                "workspace": {"type": "string", "minLength": 1, "description": "当前项目工作区绝对路径"},
-            },
-            ["workspace"],
+            f"毫秒级只读探测引擎({rt_csv})状态、别名、在途单、子仓与未读数。",
+            {"workspace": ws_prop, "verbose": bool_opt, "force_refresh": bool_opt},
+            [],
             read_only=True,
             open_world=False,
         ),
         _tool_spec(
             "peer_sync_context",
-            "纯本地上下文同步（项目文件严格只读；mark_inbox_read=true 默认更新本机 0600 账本收件箱已读状态）：免手动交接词，按当前项目（及已绑定关联目录组）拉取另一端或全网软件（from_runtime='all'）最新活跃会话、项目置顶共识板（优先展示硬约束，最多 25 条）、未读跨端交接信箱，并与磁盘 Git/文件 mtime 做漂移校准。",
+            "同步对端最新会话、实时AGENTS.md、置顶共识、收件箱与Git漂移(项目零写入)。",
             {
-                "workspace": {"type": "string", "minLength": 1, "description": "当前项目工作区绝对路径"},
-                "from_runtime": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": f"可选，指定拉取来源（{rt_csv} 或 'all' 拉取全网对端），默认智能选择最近活跃对端",
-                },
-                "extra_read_paths": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "可选，附加核对的关联文件或目录绝对路径",
-                },
-                "max_turns": {"type": "integer", "minimum": 1, "maximum": 30, "description": "提取最近轮数，默认 8"},
-                "mark_inbox_read": {"type": "boolean", "description": "是否将当前端收件箱未读消息标为已读，默认 true"},
+                "workspace": ws_prop,
+                "from_runtime": {**str_opt, "description": f"{rt_csv}或all"},
+                "extra_read_paths": str_arr,
+                "max_turns": {"type": "integer", "minimum": 1, "maximum": 30},
+                "mark_inbox_read": bool_opt,
+                "verbose": bool_opt,
             },
-            ["workspace"],
+            [],
             read_only=False,
             open_world=False,
         ),
         _tool_spec(
             "peer_audit",
-            f"在当前窗口内一键呼叫任意对端 AI（{rt_csv}）对当前成果做独立 P0/P1/P2 审计（用户项目文件严格只读；自动携带最多 25 条项目置顶共识[constraint 最高优先]、脱敏上下文与 Diff；codex / antigravity / claude_code 支持附图、model 覆盖与工作区外只读路径，deepseek 不支持时显式报错；结果在 0600 账本留痕支持 peer_reply 多轮追问）。",
+            "呼叫对端在只读沙箱做P0/P1/P2独立审计(AST切片预内联+反幻觉核验)。",
             {
-                "workspace": {"type": "string", "minLength": 1, "description": "当前项目工作区绝对路径"},
-                "task": {"type": "string", "minLength": 1, "description": "本次希望对方审计的目标与重点"},
-                "focus_files": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "可选，重点核查的文件、目录或截图绝对路径（deepseek 与自定义引擎不支持截图附件）",
-                },
-                "criteria": {"type": "string", "description": "可选，补充验收标准或硬性约束"},
-                "target_runtime": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": f"可选，指定目标软件（{rt_csv}；支持别名 agy / claude / dsh），默认智能路由对端",
-                },
-                "model": {"type": "string", "minLength": 1, "description": "可选，指定对端模型 slug（deepseek 由 profile 决定，不支持单次覆盖）"},
-                "timeout_sec": {"type": "integer", "minimum": 15, "maximum": 600, "description": "超时秒数，默认 180"},
+                "workspace": ws_prop,
+                "task": {**str_opt, "description": "审计重点"},
+                "focus_files": str_arr,
+                "criteria": {"type": "string"},
+                "target_runtime": str_opt,
+                "model": str_opt,
+                "depth": depth_prop,
+                "inline_focus": bool_opt,
+                "async_mode": bool_opt,
+                "timeout_sec": tmo_180,
             },
-            ["workspace", "task"],
+            ["task"],
             read_only=True,
             open_world=True,
         ),
         _tool_spec(
             "peer_optimize",
-            f"当对当前设计、文案或代码不满意时，一键呼叫任意对端 AI（{rt_csv}）在只读沙箱内独立诊断并回传 1–3 套可落地优化方案（codex / antigravity / claude_code 支持附图与 model 覆盖；支持后续 peer_reply 多轮探讨或切端接棒）。",
+            "呼叫对端在只读沙箱输出优化方案或prose纯自然语言改写稿。",
             {
-                "workspace": {"type": "string", "minLength": 1, "description": "当前项目工作区绝对路径"},
-                "task": {"type": "string", "minLength": 1, "description": "需要优化的对象与期望目标"},
-                "dissatisfaction": {"type": "string", "description": "当前具体觉得别扭或不满意的地方"},
-                "focus_files": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "可选，相关源码、文档或渲染截图绝对路径（deepseek 与自定义引擎不支持截图附件）",
-                },
-                "target_runtime": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": f"可选，指定目标软件（{rt_csv}；支持别名 agy / claude / dsh），默认智能路由对端",
-                },
-                "model": {"type": "string", "minLength": 1, "description": "可选，指定对端模型 slug（deepseek 不支持单次覆盖）"},
-                "timeout_sec": {"type": "integer", "minimum": 15, "maximum": 600, "description": "超时秒数，默认 180"},
+                "workspace": ws_prop,
+                "task": {**str_opt, "description": "优化目标"},
+                "dissatisfaction": {"type": "string"},
+                "focus_files": str_arr,
+                "output_mode": {"type": "string", "enum": list(VALID_OUTPUT_MODES)},
+                "target_runtime": str_opt,
+                "model": str_opt,
+                "depth": depth_prop,
+                "inline_focus": bool_opt,
+                "async_mode": bool_opt,
+                "timeout_sec": tmo_180,
             },
-            ["workspace", "task"],
+            ["task"],
             read_only=True,
             open_world=True,
         ),
         _tool_spec(
             "peer_reply",
-            "基于同项目组上一轮 exchange_id 与对端 AI 进行多轮连续追问、技术辩论或改后复核（严格校验工作区归属；优先原生 resume 对端同一 session_id，反向回问、切换目标或原会话不可恢复时自动回退为携带围栏历史链的新会话，由 native_session_resumed 与 resumed_from_session 标明；用户项目文件严格只读）。",
+            "基于exchange_id(默认latest)在原只读会话做纯增量追问或复核。",
             {
-                "workspace": {"type": "string", "minLength": 1, "description": "当前项目工作区绝对路径"},
-                "exchange_id": {"type": "string", "minLength": 4, "description": "同项目组上一轮账本 ID（如 ex-xxxx）"},
-                "message": {"type": "string", "minLength": 1, "description": "本轮追问、约束说明或请求复核的修改说明"},
-                "focus_files": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "可选，本轮新增或修改后需重点复核的文件/截图路径（deepseek 与自定义引擎不支持截图附件）",
-                },
-                "target_runtime": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "可选，默认自动路由给该 exchange_id 对应的另一方软件",
-                },
-                "model": {"type": "string", "minLength": 1, "description": "可选，指定对端模型 slug（deepseek 不支持单次覆盖）"},
-                "timeout_sec": {"type": "integer", "minimum": 15, "maximum": 600, "description": "超时秒数，默认 180"},
+                "workspace": ws_prop,
+                "exchange_id": {"type": "string", "minLength": 4},
+                "message": {**str_opt, "description": "追问或修改说明"},
+                "focus_files": str_arr,
+                "target_runtime": str_opt,
+                "model": str_opt,
+                "depth": depth_prop,
+                "async_mode": bool_opt,
+                "timeout_sec": tmo_180,
             },
-            ["workspace", "exchange_id", "message"],
+            ["message"],
             read_only=True,
             open_world=True,
         ),
         _tool_spec(
             "peer_panel",
-            f"多软件并发盲审/方案会诊：基于会诊启动前冻结的同一份上下文快照，并发派发只读审计或优化请求（未传 target_runtimes 时自动召集本机全部 available=true 的非宿主对端；显式传参时支持指定 1~6 个非宿主已注册对端，未就绪或单端调用异常将自动隔离记入 failed_runtimes 而不中断其余对端会诊）。",
+            "基于冻结快照并发召集1~6个对端独立盲审或比选，输出共识与分歧矩阵。",
             {
-                "workspace": {"type": "string", "minLength": 1, "description": "当前项目工作区绝对路径"},
-                "task": {"type": "string", "minLength": 1, "description": "会诊审计或优化任务描述"},
-                "mode": {"type": "string", "enum": ["audit", "optimize"], "description": "会诊模式：audit（盲审）或 optimize（方案比选），默认 audit"},
-                "target_runtimes": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "可选，显式指定 1~6 个参会对端软件（不含当前宿主自身；单端不可用时记入 failed_runtimes），默认自动召集全部 available=true 对端",
-                },
-                "focus_files": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "可选，重点文件、目录或截图绝对路径",
-                },
-                "criteria": {"type": "string", "description": "可选，audit 模式下的补充验收标准"},
-                "dissatisfaction": {"type": "string", "description": "可选，optimize 模式下当前不满意的具体点"},
-                "timeout_sec": {"type": "integer", "minimum": 15, "maximum": 600, "description": "单引擎超时秒数，默认 180"},
+                "workspace": ws_prop,
+                "task": str_opt,
+                "mode": {"type": "string", "enum": ["audit", "optimize"]},
+                "target_runtimes": {"type": "array", "minItems": 1, "maxItems": 6, "items": str_opt},
+                "focus_files": str_arr,
+                "criteria": {"type": "string"},
+                "dissatisfaction": {"type": "string"},
+                "depth": depth_prop,
+                "async_mode": bool_opt,
+                "timeout_sec": tmo_180,
             },
-            ["workspace", "task"],
+            ["task"],
             read_only=True,
             open_world=True,
         ),
         _tool_spec(
             "peer_try_in_worktree",
-            f"基于当前 HEAD 创建独立 detach Git 工作树，让指定对端软件（{rt_csv}）在隔离目录中真动手试改一版并返回变更清单、SHA-256 指纹与 Diff（绝不修改主工作区文件）。",
+            "兼容v4 Git worktree隔离试改(run)、带备份合入(apply)与丢弃(discard)。",
             {
-                "workspace": {"type": "string", "minLength": 1, "description": "Git 仓库工作区绝对路径"},
-                "task": {"type": "string", "minLength": 1, "description": "希望对方在隔离工作树中实现或重构的任务"},
-                "target_runtime": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": f"可选，指定执行试改的软件（{rt_csv}），默认智能选择对端",
-                },
-                "model": {"type": "string", "minLength": 1, "description": "可选，指定对端模型 slug（deepseek 不支持单次覆盖）"},
-                "timeout_sec": {"type": "integer", "minimum": 30, "maximum": 600, "description": "超时秒数，默认 240"},
+                "workspace": ws_prop,
+                "action": {"type": "string", "enum": ["run", "apply", "discard"]},
+                "task": {"type": "string"},
+                "exchange_id": {"type": "string"},
+                "include_dirty": bool_opt,
+                "force": bool_opt,
+                "cleanup": bool_opt,
+                "target_runtime": str_opt,
+                "model": str_opt,
+                "depth": depth_prop,
+                "async_mode": bool_opt,
+                "timeout_sec": {"type": "integer", "minimum": 30, "maximum": 600},
             },
-            ["workspace", "task"],
+            [],
             read_only=False,
             open_world=True,
         ),
         _tool_spec(
             "peer_pin_memory",
-            "纯本地共享记忆板（写入 0600 账本，不改项目文件、不联网）：置顶、列出或移除同项目组跨所有 AI 软件共享的硬约束（constraint）、关键决策（decision）、里程碑（milestone）与备忘（note）；默认 action='list'、默认 category='decision'，跨端呼叫按硬约束最高优先最多注入 25 条（返回字段全部经证据围栏包裹）。",
+            "跨软件共享记忆板(project/global)，支持add/upsert/batch_upsert/list/remove。",
             {
-                "workspace": {"type": "string", "minLength": 1, "description": "当前项目工作区绝对路径"},
-                "action": {"type": "string", "enum": ["add", "list", "remove"], "description": "操作类型：add / list / remove，默认 list"},
-                "category": {
-                    "type": "string",
-                    "enum": list(VALID_PIN_CATEGORIES),
-                    "description": "条目类别：constraint（硬约束）/ decision（决策）/ milestone（里程碑）/ note（备忘）",
+                "workspace": ws_prop,
+                "action": {"type": "string", "enum": ["add", "upsert", "batch_upsert", "list", "remove"]},
+                "scope": {"type": "string", "enum": ["project", "global", "all"]},
+                "category": {"type": "string", "enum": list(VALID_PIN_CATEGORIES)},
+                "key": {"type": "string"},
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "ttl_hours": {"type": "number", "minimum": 0},
+                "pin_id": {"type": "string"},
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 30,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": str_opt,
+                            "content": str_opt,
+                            "category": {"type": "string", "enum": list(VALID_PIN_CATEGORIES)},
+                            "scope": {"type": "string", "enum": ["project", "global"]},
+                            "key": {"type": "string"},
+                            "workspace": {"type": "string"},
+                            "ttl_hours": {"type": "number", "minimum": 0},
+                        },
+                        "required": ["title", "content"],
+                    },
                 },
-                "title": {"type": "string", "description": "action='add' 时的简短标题"},
-                "content": {"type": "string", "description": "action='add' 时的具体约束或决策内容"},
-                "pin_id": {"type": "string", "description": "action='remove' 时要移除的 pin-xxxx ID"},
             },
-            ["workspace"],
+            [],
             read_only=False,
             open_world=False,
         ),
         _tool_spec(
             "peer_send_message",
-            f"纯本地跨软件交接信箱（写入 0600 账本，不联网）：向指定软件（{rt_csv}）或 '*'（全体软件广播）投递结构化交接便签或待办提醒；目标软件调用 peer_sync_context 时自动置顶收到。",
+            "向指定引擎或*(全体)投递project/global跨端交接便签。",
             {
-                "workspace": {"type": "string", "minLength": 1, "description": "当前项目工作区绝对路径"},
-                "body": {"type": "string", "minLength": 1, "description": "交接消息正文"},
-                "to_runtime": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": f"接收方软件（{rt_csv} 或 '*' 广播给全体对端），默认 '*'",
-                },
-                "subject": {"type": "string", "description": "可选，消息主题"},
-                "related_exchange_id": {"type": "string", "description": "可选，关联的审计/优化账本 ID（ex-xxxx）"},
+                "workspace": ws_prop,
+                "body": str_opt,
+                "to_runtime": str_opt,
+                "subject": {"type": "string"},
+                "related_exchange_id": {"type": "string"},
+                "scope": {"type": "string", "enum": ["project", "global"]},
             },
-            ["workspace", "body"],
+            ["body"],
             read_only=False,
             open_world=False,
         ),
         _tool_spec(
             "peer_link_workspaces",
-            "纯本地项目目录组绑定：当同一逻辑项目在不同软件中打开了平行关联目录（例如软件 A 打开「职业规划」、软件 B 打开「艺术」）时，将它们持久绑定为同一项目组，此后会话同步、共识板、信箱与检索自动跨目录贯通。",
+            "绑定平行目录组(link/unlink/list)或管理项目短别名(alias/unalias/aliases)。",
             {
-                "workspace": {"type": "string", "minLength": 1, "description": "当前主工作区绝对路径"},
-                "action": {"type": "string", "enum": ["link", "unlink", "list"], "description": "操作：link / unlink / list，默认 list"},
-                "linked_paths": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "action='link' 或 'unlink' 时的关联目录绝对路径列表",
-                },
-                "note": {"type": "string", "description": "可选，绑定备注"},
+                "workspace": ws_prop,
+                "action": {"type": "string", "enum": ["link", "unlink", "list", "alias", "unalias", "aliases"]},
+                "linked_paths": str_arr,
+                "alias": {"type": "string"},
+                "note": {"type": "string"},
             },
-            ["workspace"],
+            [],
             read_only=False,
             open_world=False,
         ),
         _tool_spec(
             "peer_search_history",
-            f"纯本地只读：按关键词同时跨全部已接入 AI 软件（{rt_csv}）、置顶共识板与共享账本检索同项目组的历史讨论与决定（结果全部脱敏并加围栏）。",
+            "并发检索同项目组全部引擎会话、置顶共识与账本历史。",
             {
-                "workspace": {"type": "string", "minLength": 1, "description": "当前项目工作区绝对路径"},
-                "query": {"type": "string", "minLength": 1, "description": "检索关键词"},
-                "runtime": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": f"检索范围：'all'（默认，检索全部软件，亦兼容 'both'）或指定单一软件（{rt_csv}）",
-                },
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "最多返回条数，默认 8"},
+                "workspace": ws_prop,
+                "query": str_opt,
+                "runtime": str_opt,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
             },
-            ["workspace", "query"],
+            ["query"],
             read_only=True,
             open_world=False,
+        ),
+        _tool_spec(
+            "peer_jobs",
+            "只读查询独立后台任务状态、阶段心跳与结果(list/get)。",
+            {
+                "workspace": ws_prop,
+                "action": {"type": "string", "enum": ["list", "get"]},
+                "job_id": {"type": "string"},
+                "wait_sec": {"type": "integer", "minimum": 0, "maximum": 30},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30},
+            },
+            [],
+            read_only=True,
+            open_world=False,
+        ),
+        _tool_spec(
+            "peer_delegate",
+            "按《5+3契约》在仓外隔离沙箱(Git水合/非Git APFS)派单施工(工程默认codex,prose默认antigravity)，Seatbelt独立跑verify_cmds并自动打回修补(主目录零写入)。",
+            {
+                "workspace": ws_prop,
+                "goal": {**str_opt, "description": "施工目标与方案"},
+                "task_slug": str_opt,
+                "non_goals": {**str_arr, "description": "禁改项"},
+                "touch_files": {**str_arr, "description": "可改文件范围"},
+                "must_reuse": {**str_arr, "description": "必复用函数(file.py:sym)"},
+                "forbidden_files": str_arr,
+                "verbatim_locks": {**str_arr, "description": "原样锁死文案/字面量"},
+                "verify_cmds": {**str_arr, "description": "沙箱独立验收命令"},
+                "required_cases": {**str_arr, "description": "必测新场景"},
+                "focus_files": str_arr,
+                "output_mode": {"type": "string", "enum": list(VALID_OUTPUT_MODES)},
+                "auto_fix_rounds": {"type": "integer", "minimum": 0, "maximum": 2},
+                "stack_on": {"type": "string"},
+                "allow_overlap": bool_opt,
+                "include_dirty": bool_opt,
+                "background": bool_opt,
+                "target_runtime": str_opt,
+                "model": str_opt,
+                "depth": depth_prop,
+                "timeout_sec": tmo_240,
+            },
+            ["goal"],
+            read_only=False,
+            open_world=True,
+        ),
+        _tool_spec(
+            "peer_iterate",
+            "对在途隔离单(task_slug)在同一隔离沙箱原会话继续可写返工/微调并重跑硬门禁(主目录零写入)。",
+            {
+                "workspace": ws_prop,
+                "task_slug": str_opt,
+                "feedback": {**str_opt, "description": "返工或微调要求"},
+                "verify_cmds": str_arr,
+                "verbatim_locks": str_arr,
+                "auto_fix_rounds": {"type": "integer", "minimum": 0, "maximum": 2},
+                "is_auto_review": bool_opt,
+                "background": bool_opt,
+                "model": str_opt,
+                "depth": depth_prop,
+                "timeout_sec": tmo_240,
+            },
+            ["feedback"],
+            read_only=False,
+            open_world=True,
+        ),
+        _tool_spec(
+            "peer_apply",
+            "隔离单收口与清理：list(查在途/可撤回)、apply(预追平合体测试+0600备份合入并当场删沙箱/截图)、discard(丢弃)、undo(无损撤回并消费备份)、gc(清缓存)。",
+            {
+                "workspace": ws_prop,
+                "action": {"type": "string", "enum": ["list", "apply", "discard", "undo", "gc"]},
+                "task_slug": str_opt,
+                "force": bool_opt,
+                "cleanup": bool_opt,
+                "verify_timeout_sec": {"type": "integer", "minimum": 15, "maximum": 300},
+            },
+            [],
+            read_only=False,
+            open_world=False,
+        ),
+        _tool_spec(
+            "peer_elevate",
+            "原地召唤主创引擎(默认antigravity)接管重塑粗糙网页/交互/文案：无头Chrome拍双视口真图体检->按UI/UX标尺重构->按需同沙箱唤醒codex补后端字段->零报错零溢出复验(主目录零写入)。",
+            {
+                "workspace": ws_prop,
+                "complaint": {**str_opt, "description": "用户任务与对界面/交互/文案的不满(勿写死板样式指令)"},
+                "task_slug": str_opt,
+                "entry": {"type": "string", "description": "预览入口(index.html或含{port}命令,省略自动探测)"},
+                "frontend_files": str_arr,
+                "forbidden_files": str_arr,
+                "backend_notes": {"type": "string"},
+                "verify_cmds": str_arr,
+                "auto_coop": bool_opt,
+                "auto_fix_rounds": {"type": "integer", "minimum": 0, "maximum": 2},
+                "visual_check": bool_opt,
+                "include_dirty": bool_opt,
+                "background": bool_opt,
+                "target_runtime": str_opt,
+                "model": str_opt,
+                "depth": depth_prop,
+                "timeout_sec": tmo_240,
+            },
+            ["complaint"],
+            read_only=False,
+            open_world=True,
         ),
     ]
 
@@ -278,7 +370,7 @@ TOOLS_BY_NAME: dict[str, dict[str, Any]] = {spec["name"]: spec for spec in TOOLS
 
 
 def _validate_tool_args(spec: dict[str, Any], args: dict[str, Any]) -> None:
-    """严格执行 inputSchema 的必填、额外字段、类型、枚举、布尔、字符串长度与整数上下界校验。"""
+    """严格执行 inputSchema 的必填、额外字段、类型、枚举、布尔、字符串长度、数值与整数上下界校验。"""
     schema = spec["inputSchema"]
     props = schema["properties"]
     required = schema.get("required") or []
@@ -312,14 +404,55 @@ def _validate_tool_args(spec: dict[str, Any], args: dict[str, Any]) -> None:
                 raise ValueError(f"参数 {key} 不能小于 {rule['minimum']}")
             if "maximum" in rule and val > rule["maximum"]:
                 raise ValueError(f"参数 {key} 不能大于 {rule['maximum']}")
+        elif expected == "number":
+            if type(val) not in (int, float):
+                raise ValueError(f"参数 {key} 必须为数字")
+            if "minimum" in rule and val < rule["minimum"]:
+                raise ValueError(f"参数 {key} 不能小于 {rule['minimum']}")
         elif expected == "array":
             if not isinstance(val, list):
                 raise ValueError(f"参数 {key} 必须为数组")
+            if "minItems" in rule and len(val) < rule["minItems"]:
+                raise ValueError(f"参数 {key} 至少需要 {rule['minItems']} 项")
+            if "maxItems" in rule and len(val) > rule["maxItems"]:
+                raise ValueError(f"参数 {key} 最多允许 {rule['maxItems']} 项")
             item_rule = rule.get("items") or {}
             for idx, elem in enumerate(val):
                 if item_rule.get("type") == "string":
                     if not isinstance(elem, str) or ("minLength" in item_rule and len(elem) < item_rule["minLength"]):
                         raise ValueError(f"参数 {key}[{idx}] 必须为非空字符串")
+                elif item_rule.get("type") == "object":
+                    if not isinstance(elem, dict):
+                        raise ValueError(f"参数 {key}[{idx}] 必须为对象")
+
+
+_MAX_TOOL_BYTES = 32768
+
+
+def _tool_text(payload: dict[str, Any]) -> str:
+    """超限时按字段裁剪，保留完整 JSON、状态和可追溯 ID，不切断证据围栏。"""
+    def encode(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    raw = encode(payload)
+    if len(raw.encode("utf-8")) <= _MAX_TOOL_BYTES:
+        return raw
+    compact: dict[str, Any] = {"truncated": True}
+    priority = ("error", "message", "status", "exchange_id", "job_id", "task_slug", "action",
+                "applied", "undone", "discarded", "sandbox_cleaned", "gate_report", "inbox_pulse")
+    for key in dict.fromkeys((*priority, *payload)):
+        if key not in payload or key == "truncated":
+            continue
+        value = payload[key]
+        if key == "gate_report" and isinstance(value, dict):
+            value = {k: value[k] for k in ("passed", "circuit_breaker", "auto_bounces_used", "visual_passed") if k in value}
+        if isinstance(value, str) and len(value) > 2000 and "<peer_context_evidence>" not in value:
+            value = value[:2000] + "…"
+        if len(encode(value).encode("utf-8")) <= 8192:
+            compact[key] = value
+            if len(encode(compact).encode("utf-8")) > _MAX_TOOL_BYTES:
+                del compact[key]
+    return encode(compact)
 
 
 def _rpc_error(identifier: Any, code: int, message: str) -> dict[str, Any]:
@@ -327,7 +460,7 @@ def _rpc_error(identifier: Any, code: int, message: str) -> dict[str, Any]:
 
 
 class McpSession:
-    """无状态外层的标准 MCP JSON-RPC 2.0 会话处理器。"""
+    """无状态外层的标准 MCP JSON-RPC 2.0 会话处理器（紧凑 JSON 序列化，节省宿主 Token）。"""
 
     def __init__(self, service: BridgeService):
         self.service = service
@@ -350,115 +483,220 @@ class McpSession:
         if spec is None:
             return {
                 "isError": True,
-                "content": [{"type": "text", "text": json.dumps({"error": f"unknown_tool: {name}"}, ensure_ascii=False)}],
+                "content": [{"type": "text", "text": _tool_text({"error": f"unknown_tool: {name}"})}],
             }
         try:
             _validate_tool_args(spec, args)
+            ws_arg = args.get("workspace")
             if name == "bridge_status":
-                payload = self.service.bridge_status(args["workspace"])
+                payload = self.service.bridge_status(
+                    ws_arg,
+                    verbose=args.get("verbose", False),
+                    force_refresh=args.get("force_refresh", False),
+                )
             elif name == "peer_sync_context":
                 payload = self.service.peer_sync_context(
-                    args["workspace"],
+                    ws_arg,
                     from_runtime=args.get("from_runtime"),
                     extra_read_paths=args.get("extra_read_paths"),
-                    max_turns=args.get("max_turns", 8),
+                    max_turns=args.get("max_turns", 6),
                     mark_inbox_read=args.get("mark_inbox_read", True),
+                    verbose=args.get("verbose", False),
                 )
             elif name == "peer_audit":
                 payload = self.service.peer_audit(
-                    args["workspace"],
+                    ws_arg,
                     args["task"],
                     focus_files=args.get("focus_files"),
                     criteria=args.get("criteria") or "",
                     target_runtime=args.get("target_runtime"),
                     model=args.get("model"),
+                    depth=args.get("depth") or "standard",
+                    inline_focus=args.get("inline_focus", True),
+                    async_mode=args.get("async_mode", False),
                     timeout_sec=args.get("timeout_sec", 180),
                 )
             elif name == "peer_optimize":
                 payload = self.service.peer_optimize(
-                    args["workspace"],
+                    ws_arg,
                     args["task"],
                     dissatisfaction=args.get("dissatisfaction") or "",
                     focus_files=args.get("focus_files"),
+                    output_mode=args.get("output_mode") or "code",
                     target_runtime=args.get("target_runtime"),
                     model=args.get("model"),
+                    depth=args.get("depth") or "standard",
+                    inline_focus=args.get("inline_focus", True),
+                    async_mode=args.get("async_mode", False),
                     timeout_sec=args.get("timeout_sec", 180),
                 )
             elif name == "peer_reply":
                 payload = self.service.peer_reply(
-                    args["workspace"],
-                    args["exchange_id"],
+                    ws_arg,
+                    args.get("exchange_id") or "latest",
                     args["message"],
                     focus_files=args.get("focus_files"),
                     target_runtime=args.get("target_runtime"),
                     model=args.get("model"),
+                    depth=args.get("depth") or "standard",
+                    async_mode=args.get("async_mode", False),
                     timeout_sec=args.get("timeout_sec", 180),
                 )
             elif name == "peer_panel":
                 payload = self.service.peer_panel(
-                    args["workspace"],
+                    ws_arg,
                     args["task"],
                     mode=args.get("mode") or "audit",
                     target_runtimes=args.get("target_runtimes"),
                     focus_files=args.get("focus_files"),
                     criteria=args.get("criteria") or "",
                     dissatisfaction=args.get("dissatisfaction") or "",
+                    depth=args.get("depth") or "standard",
+                    async_mode=args.get("async_mode", False),
                     timeout_sec=args.get("timeout_sec", 180),
                 )
             elif name == "peer_try_in_worktree":
                 payload = self.service.peer_try_in_worktree(
-                    args["workspace"],
-                    args["task"],
+                    ws_arg,
+                    args.get("task") or "",
+                    action=args.get("action") or "run",
+                    exchange_id=args.get("exchange_id") or "",
+                    include_dirty=args.get("include_dirty", True),
+                    force=args.get("force", False),
+                    cleanup=args.get("cleanup", True),
                     target_runtime=args.get("target_runtime"),
                     model=args.get("model"),
+                    depth=args.get("depth") or "standard",
+                    async_mode=args.get("async_mode", False),
                     timeout_sec=args.get("timeout_sec", 240),
                 )
             elif name == "peer_pin_memory":
                 payload = self.service.peer_pin_memory(
-                    args["workspace"],
+                    ws_arg,
                     action=args.get("action") or "list",
                     title=args.get("title") or "",
                     content=args.get("content") or "",
                     category=args.get("category") or "decision",
+                    scope=args.get("scope"),
+                    key=args.get("key") or "",
+                    ttl_hours=float(args.get("ttl_hours") or 0.0),
                     pin_id=args.get("pin_id") or "",
+                    items=args.get("items"),
                 )
             elif name == "peer_send_message":
                 payload = self.service.peer_send_message(
-                    args["workspace"],
+                    ws_arg,
                     args["body"],
                     to_runtime=args.get("to_runtime") or "*",
                     subject=args.get("subject") or "",
                     related_exchange_id=args.get("related_exchange_id") or "",
+                    scope=args.get("scope") or "project",
                 )
             elif name == "peer_link_workspaces":
                 payload = self.service.peer_link_workspaces(
-                    args["workspace"],
+                    ws_arg,
                     action=args.get("action") or "list",
                     linked_paths=args.get("linked_paths"),
+                    alias=args.get("alias") or "",
                     note=args.get("note") or "",
                 )
             elif name == "peer_search_history":
                 payload = self.service.peer_search_history(
-                    args["workspace"],
+                    ws_arg,
                     args["query"],
                     runtime=args.get("runtime") or "all",
                     limit=args.get("limit", 8),
+                )
+            elif name == "peer_jobs":
+                payload = self.service.peer_jobs(
+                    ws_arg,
+                    action=args.get("action") or "list",
+                    job_id=args.get("job_id") or "",
+                    wait_sec=args.get("wait_sec", 0),
+                    limit=args.get("limit", 10),
+                )
+            elif name == "peer_delegate":
+                payload = self.service.peer_delegate(
+                    ws_arg,
+                    args["goal"],
+                    task_slug=args.get("task_slug") or "",
+                    non_goals=args.get("non_goals"),
+                    touch_files=args.get("touch_files"),
+                    must_reuse=args.get("must_reuse"),
+                    forbidden_files=args.get("forbidden_files"),
+                    verbatim_locks=args.get("verbatim_locks"),
+                    verify_cmds=args.get("verify_cmds"),
+                    required_cases=args.get("required_cases"),
+                    focus_files=args.get("focus_files"),
+                    output_mode=args.get("output_mode") or "code",
+                    auto_fix_rounds=args.get("auto_fix_rounds", 2),
+                    stack_on=args.get("stack_on") or "",
+                    allow_overlap=args.get("allow_overlap", False),
+                    include_dirty=args.get("include_dirty", True),
+                    background=args.get("background", False),
+                    target_runtime=args.get("target_runtime"),
+                    model=args.get("model"),
+                    depth=args.get("depth") or "standard",
+                    timeout_sec=args.get("timeout_sec", 240),
+                )
+            elif name == "peer_iterate":
+                payload = self.service.peer_iterate(
+                    ws_arg,
+                    args["feedback"],
+                    task_slug=args.get("task_slug") or "latest",
+                    verify_cmds=args.get("verify_cmds"),
+                    verbatim_locks=args.get("verbatim_locks"),
+                    auto_fix_rounds=args.get("auto_fix_rounds", 1),
+                    is_auto_review=args.get("is_auto_review", False),
+                    background=args.get("background", False),
+                    model=args.get("model"),
+                    depth=args.get("depth") or "standard",
+                    timeout_sec=args.get("timeout_sec", 240),
+                )
+            elif name == "peer_apply":
+                payload = self.service.peer_apply(
+                    ws_arg,
+                    action=args.get("action") or "list",
+                    task_slug=args.get("task_slug") or "latest",
+                    force=args.get("force", False),
+                    cleanup=args.get("cleanup", True),
+                    verify_timeout_sec=args.get("verify_timeout_sec", 120),
+                )
+            elif name == "peer_elevate":
+                payload = self.service.peer_elevate(
+                    ws_arg,
+                    args["complaint"],
+                    task_slug=args.get("task_slug") or "",
+                    entry=args.get("entry") or "",
+                    frontend_files=args.get("frontend_files"),
+                    forbidden_files=args.get("forbidden_files"),
+                    backend_notes=args.get("backend_notes") or "",
+                    verify_cmds=args.get("verify_cmds"),
+                    auto_coop=args.get("auto_coop", True),
+                    auto_fix_rounds=args.get("auto_fix_rounds", 2),
+                    visual_check=args.get("visual_check", True),
+                    include_dirty=args.get("include_dirty", True),
+                    background=args.get("background", False),
+                    target_runtime=args.get("target_runtime"),
+                    model=args.get("model"),
+                    depth=args.get("depth") or "standard",
+                    timeout_sec=args.get("timeout_sec", 240),
                 )
             else:
                 raise ValueError(f"unknown_tool: {name}")
             return {
                 "isError": False,
-                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+                "content": [{"type": "text", "text": _tool_text(payload)}],
             }
         except DriverInvocationError as exc:
             return {
                 "isError": True,
-                "content": [{"type": "text", "text": json.dumps({"error": exc.code, "message": str(exc), "detail": exc.detail}, ensure_ascii=False)}],
+                "content": [{"type": "text", "text": _tool_text({"error": exc.code, "message": str(exc), "detail": exc.detail})}],
             }
         except (KeyError, ValueError, TypeError, RuntimeError, OSError) as exc:
             return {
                 "isError": True,
-                "content": [{"type": "text", "text": json.dumps({"error": type(exc).__name__, "message": str(exc)}, ensure_ascii=False)}],
+                "content": [{"type": "text", "text": _tool_text({"error": type(exc).__name__, "message": str(exc)})}],
             }
 
     def dispatch(self, request: Any) -> dict[str, Any] | None:
@@ -514,7 +752,7 @@ class McpSession:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Threadline 多软件通用直连 MCP Server (stdio)")
+    parser = argparse.ArgumentParser(description="Threadline v4 多软件通用直连 MCP Server (stdio)")
     parser.add_argument(
         "--runtime",
         required=True,
@@ -537,7 +775,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             resp = session.receive(req)
         if resp is not None:
-            sys.stdout.buffer.write(json.dumps(resp, ensure_ascii=False).encode("utf-8") + b"\n")
+            sys.stdout.buffer.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
             sys.stdout.buffer.flush()
     return 0
 

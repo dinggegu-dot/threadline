@@ -1,8 +1,8 @@
-# Threadline · 多软件通用原生 AI 直连协同总线
+# Threadline v5.1 · 双平台双向专长共生、原地视觉救场与零垃圾隔离监工引擎
 
-> **不造第三方套壳 UI，不买中转云 API，不手写 `/handoff`——用纯本机 Python 标准库 MCP 协议总线，把 Google Antigravity、OpenAI Codex、Anthropic Claude Code 与 DeepSeek Harness 连接成同一套可多轮互审、并发盲审、共享硬约束的协同网络。**
+> **不造第三方套壳 UI，不买中转云 API，不留一丝工程垃圾——无论你从 Antigravity 还是从 Codex 开局，都能留在当前窗口调用对端最强长板：在 Antigravity 聊透方案可派 Codex 在水合隔离区严谨写后端跑单测（`peer_delegate`）；在 Codex 觉得网页/交互太糙太工程师化，可原地召唤 Antigravity 通过无头 Chrome 实拍真图重塑体验并自动同沙箱前后端联调（`peer_elevate`）。默认在合入或丢弃后清除隔离沙箱与临时截图。**
 
-[设计初衷](#一设计初衷为什么会有-threadline) · [核心机制](#二核心机制多软件如何原生直连多轮续聊与并发盲审) · [信息呈现与状态设计](#三信息呈现与状态治理为什么切软件不丢进度与硬约束) · [技术框架与代码/模型边界](#四技术框架哪些由代码执行哪些由模型处理) · [快速挂载与实机验证](#五两分钟一键挂载与回归验证)
+[设计初衷](#一设计初衷为什么会有-threadline) · [v5 核心升级](#二核心机制前店后厂如何契约派单双层监工与无损合入) · [信息呈现与状态治理](#三信息呈现与状态治理为什么切软件不丢进度与硬约束) · [技术框架与代码/模型边界](#四技术框架哪些由代码执行哪些由模型处理) · [快速挂载与实机验证](#五两分钟一键挂载与回归验证)
 
 ---
 
@@ -11,75 +11,87 @@
 在日常深度研发、写作与作品集打磨中，很少有人只依赖单一 AI 编程软件——我们会同时使用 **Google Antigravity（AGY）**、**OpenAI Codex**、**Anthropic Claude Code** 与 **DeepSeek Harness（DSH）**，让不同模型的长处互相补位。但真正重度混用时，会反复撞上四个极具体的摩擦：
 
 1. **手工 `/handoff` 极其割裂**：每当做完一步想请另一家独立审稿，或对当前设计不满意想让对面换个思路，都要先让当前软件总结交接词 → 切窗口 → 粘贴背景 → 再把意见搬回来；
-2. **单次传话无法闭环**：改完一轮代码或因为现实约束（如模板不可改）有不同判断时，没法直接回到**对方刚才那个会话**继续第 2、第 3 轮追问和复核；
-3. **硬约束与平行目录频繁失联**：30 轮前定下的项目红线容易被聊天滑窗挤丢；同一逻辑项目在不同软件里打开平行关联目录（例如 `职业规划` 与 `艺术`）就会互相看不见进度；
-4. **早期套壳工作台的教训（v1 → v3 的产品转向）**：在早期 v1（已完整封存于 `archive/v1-workbench` 分支）中，我曾尝试用独立网页工单台与前置决策板统一接管多 Agent。但真实日常使用证明：复杂创作是在“看结果 → 微调”中动态涌现的，外层网页壳会把人拽离原生桌面交互手感，且静态分工会被基座模型升级迅速抹平。
+2. **单次传话无法闭环且等待漫长**：改完一轮代码没法直接回到**对方刚才那个会话**做纯增量复核；每次呼叫冷启动 + 多轮读盘导致窗口干等 1~3 分钟；
+3. **硬约束、多目录与全局基线反复摩擦**：30 轮前定下的项目红线容易被聊天滑窗挤丢；跨项目长期基线需在多个目录逐一删改与投递；切窗口后对端对未读消息毫无感知；
+4. **早期套壳工作台的教训（v1 → v4 的产品演进）**：在早期 v1（已完整封存于 `archive/v1-workbench` 分支）中，我曾尝试用独立网页工单台与前置决策板统一接管多 Agent。但真实日常使用证明：复杂创作是在“看结果 → 微调”中动态涌现的，外层网页壳会把人拽离原生桌面交互手感。
 
-因此 **Threadline 彻底放弃第三方聊天壳**，回归最本质的定位：**作为底层的本地通用 MCP 协同总线原生嵌入你正在用的每一款 AI 编程软件，让你留在最顺手的原窗口里，像和真人搭档一样无缝互审、多轮辩论、并发盲审与随时切端接棒。**
+因此 **Threadline 彻底放弃第三方聊天壳**，作为**纯本机标准 MCP 协同引擎**原生嵌入每一款 AI 编程软件；v5.0.0 在全面继承 v4 毫秒级本地底座与全部安全红线的基础上，将协作范式从“只读评委传话”升级为**「前店共创定方案 + 后厂统一水合隔离施工 + 双层自动监工（≤2 轮）+ 沙箱预追平安全合入与一键 `undo`」**闭环。
 
-![Threadline 系统架构：四大内置原生宿主、harnesses.json 零代码扩展、11 项标准 MCP 原语与确定性底座](docs/assets/threadline-architecture.png)
+![Threadline 系统架构：四大内置原生宿主、harnesses.json 零代码扩展、标准 MCP 原语与确定性底座](docs/assets/threadline-architecture.png)
 
 ---
 
-## 二、核心机制：多软件如何原生直连、多轮续聊与并发盲审？
+升级前请先处理需要保留的旧 v5 在途工单。缺少仓外校验摘要的旧隔离区需重新派单。合入前会检查验收状态和文件指纹，`force=true` 也不能跳过这两项。多文件更新逐个原子替换，写入异常时尝试恢复。详见[审计结果与验证边界](docs/AUDIT-v5.1.md)。
 
-Threadline 将任意本地 AI 编程软件抽象为统一的 **可插拔适配器协议**（本地会话直读 + 安全沙箱执行 + 原生 `session_id` 续聊），内置四大一等公民引擎并通过 `~/.local/share/threadline/harnesses.json` 支持零代码接入未来新 CLI：
+## 二、核心机制：前店后厂如何契约派单、双层监工与无损合入？
 
-1. **原地只读独立审计（`peer_audit`）与求优化方案（`peer_optimize`）**：在任意软件窗口说一句“让 Codex 审计当前改动”或“对这里不满意，让 Antigravity 给 3 套替代方案”，总线自动打包项目置顶共识、近期对话与最新磁盘 Diff，在严格只读沙箱内唤起目标软件直读源码/截图并返回结构化报告。
-2. **原生会话多轮连续对话与复核（`peer_reply`）**：拿到审计报告改完代码后，无需重头交代背景——把上一轮 `exchange_id` 传给 `peer_reply`，总线**优先原生续接对端同一 `session_id`**（分别调用 `codex exec resume`、`agy --resume`、`claude -r`、`dsh --session-id`；在反向回问、切换目标或原会话失效时平滑回退为携带完整围栏历史链的新会话，并由返回字段 `native_session_resumed` 与 `resumed_from_session` 精确标明），附带自上一轮后新变动的磁盘文件数，直到达成 `resolution_status: "resolved"`。
-3. **冻结快照多软件并发盲审会诊（`peer_panel`）**：面对关键架构或重要文案，一句话基于启动前冻结的同一份上下文快照并发召集多款对端软件独立盲审（默认召集全部 `available=true` 非宿主对端；显式指定时支持尝试 1~6 个非宿主注册对端），彻底杜绝后启动线程偷看同轮先完成者的账本结论；即使某一家上游网关临时 `503` 或缺凭据，单端异常自动隔离记入 `failed_runtimes`，绝不中断其余引擎会诊，最终确定性聚合跨引擎共识焦点文件（每引擎对每文件至多计 1 票）并保留各自独立的 `exchange_id` 供单聊深挖。
-4. **按需零污染隔离试改（`peer_try_in_worktree`）**：需要直接对比真实代码而非纸面建议时，基于当前 `HEAD` 拉出独立 detach `git worktree` 让对端限写试改，返回变更文件清单、SHA-256 指纹与 Diff，主工作区毫发无损。
+Threadline 将任意本地 AI 编程软件抽象为统一的 **可插拔适配器协议**（零拷贝本地会话直读 + 过期秒回 SWR 探测缓存 + 安全沙箱执行 + 原生 `session_id` 续聊 + `code`/`prose` 双模输出），内置四大一等公民引擎并通过 `~/.local/share/threadline/harnesses.json` 支持零代码接入未来新 CLI：
 
-![Threadline 核心交互机制：6 轮跨软件原会话多轮复核与冻结快照并发盲审会诊](docs/assets/threadline-multiturn-flow.png)
+1. **《5+3 施工契约》派单与双层自动监工（`peer_delegate` + `peer_iterate`）**：
+   - 主脑提炼 5 项意图边界（`goal`/`non_goals`、`touch_files`/`must_reuse`/`forbidden_files`、`verbatim_locks` 原样锁死文案、`verify_cmds`/`required_cases`、`assumptions`/`pushback` 回传槽），Threadline 代码自动注入 3 项仓库硬锚点（AST 符号大纲与引用切片、实时 `AGENTS.md` 摘要、隔离区运行环境清单）；
+   - **第 1 层确定性硬门禁**：Threadline 在锁定于隔离沙箱的 Seatbelt 中独立运行 `verify_cmds`、核查文件越界与 `verbatim_locks` 字面量，未通过直接在底层 `resume` 唤醒原会话当场修补（遇环境阻断或连续相同错误立即智能熔断）；
+   - **第 2 层主脑方案核验与连续返工**：`peer_iterate` 支持在**同一隔离沙箱**保留 `workspace-write` 权限与原生 `resume` 缓存连续打磨第 2、第 3 版（自动监工累计上限默认 2 轮）。
+2. **统一隔离沙箱（`IsolatedWorkspace`）：Git 水合环境 + 非 Git APFS 副本**：
+   - Git 仓库在 Dirty-Aware `git worktree` 基础上自动挂载 `.venv*` / `node_modules` 只读软链（Seatbelt 硬件禁写源目录，独立 `TMPDIR` / `PYTHONPYCACHEPREFIX`），让 Codex 在隔离区真能跑起全量单测；
+   - 非 Git 目录（如简历目录、独立方案文件夹）自动通过 macOS APFS `cp -c` 建立零双倍空间占用的写时复制隔离副本，体验与代码仓完全统一。
+3. **多工单并行雷达、沙箱预追平合体测试与一键撤回（`peer_apply`）**：
+   - 每张工单拥有可读 `task_slug`，派单前自动扫描在途工单文件交集预警（支持 `stack_on` 堆叠），多单并行时拦截含糊 `"latest"` 防串单；
+   - `action="apply"` 若检测到主目录在派单期间有新增改动（如刚合入了并行单 A），**先在当前隔离沙箱内追平主目录差异并重跑合体测试**，全绿后再建立仓外 `0600` 逐文件原件备份包原子落入主目录；`action="undo"` 在备份保留期内按原字节撤回。每项目最多保留 3 份 24 小时内的撤回包，成功撤回即删除。
+4. **双向长板释放（`output_mode="prose"`）与脱离父进程的真后台执行器**：
+   - 工程默认路由 `codex`；润色简历、打磨文案或方案叙事支持 `output_mode="prose"`（默认路由 `antigravity`，免除紧凑 JSON 束缚，保住文字呼吸感与活人味）；
+   - `background=true` / `async_mode=true` 拉起 `start_new_session` 独立后台子进程（带 `0600` 阶段日志、有界并发锁与孤儿 PID 存活自愈），关掉宿主窗口也不丢单；探测缓存过期也 `<5ms` 先返回旧快照并后台静默刷新，彻底消除冷启动卡顿。
+
+![Threadline 核心交互机制：跨软件原会话多轮复核与冻结快照并发盲审会诊](docs/assets/threadline-multiturn-flow.png)
 
 ---
 
 ## 三、信息呈现与状态治理：为什么切软件不丢进度与硬约束？
 
-为了确保跨软件沟通的信息**不失真、不跑偏、不越界**，Threadline 在信息呈现与状态边界上做了四层精细设计：
-
-- **Return Here, Persist There（原地呈现，账本留痕）**：所有跨端审计、优化与会诊结果直接呈现在你当前正在看的窗口里，零切换闭环；同时全量脱敏落盘到本机 `0600` 私有账本（`~/.local/share/threadline/ledger.sqlite`），随时切去对面软件说一句「接手 `ex-xxxx`」即可 1 秒无缝接棒。
-- **跨全网项目置顶共识板（`peer_pin_memory`）**：支持 `constraint`（硬约束）/ `decision`（默认）/ `milestone` / `note` 四类置顶记录。SQL 先按 `active = 1` 与规范化项目组过滤，再按 `constraint` 最高优先排序，单次跨端请求最多注入 25 条并标明省略条数（实测其他项目写入 310 条新硬约束时本项目零丢失）。
-- **定向与广播交接信箱（`peer_send_message`）**：支持投递给指定软件或 `*` 广播给全体对端，按接收软件独立记录 `read_by_json` 已读位（Codex 读完广播后，Claude Code 同步时依然可见未读提醒）。
-- **平行目录项目组绑定（`peer_link_workspaces`）× 规范化 Git 边界隔离 × 磁盘漂移校准**：可将同一逻辑项目的平行目录（如 `职业规划` ↔ `艺术`）持久绑定；同时未绑定的嵌套独立子 Git 仓库在会话同步、检索、提示词打包、`peer_reply` 与 `remove_pin` 中均严格拦截；每次同步交叉比对 `git status / diff / mtime`，会话后文件发生变动立刻标红预警。
+- **Return Here, Persist There + 未读脉冲（`inbox_pulse`）**：跨端结果原地呈现且脱敏落盘到本机 `0600` 账本（`~/.local/share/threadline/ledger.sqlite`）；一旦对端投递了交接便签或后台异步单跑完，下次调用任意 Threadline 工具即自动附带 1 行 `inbox_pulse` 提醒。
+- **双层共享记忆板（`peer_pin_memory`）**：支持 `project`（默认）与 `global`（跨工作区共享）双层作用域，支持 `add` / `upsert`（按 `key`/`title` 幂等覆盖并留存 `supersedes_id` 审计链）/ `batch_upsert` / `list` / `remove` 与可选 `ttl_hours` 过期时间，跨端呼叫按 `constraint` 最高优先最多注入 25 条。
+- **项目短别名 + 可选 `workspace` + 平行目录组（`peer_link_workspaces`）**：所有工具均可省略 `workspace`（默认当前目录）或直接传短别名（如 `afr` / `threadline` / `finance`）；同时严格保持未绑定嵌套独立子 Git 仓库的边界隔离。
+- **紧凑报文（Compact Envelope）**：MCP stdio 输出紧凑 JSON，默认去除重复会话块与冗余模型列表，大幅节省宿主上下文 Token（单条工具 JSON 文本上限 32 KiB，超限时返回 `truncated=true`）。
 
 ![Threadline 信息呈现与状态治理：项目置顶共识板、广播信箱、平行目录项目组与磁盘真相校准](docs/assets/threadline-shared-state.png)
 
 ### 四大内置引擎能力矩阵 + `harnesses.json` 零代码扩展
 
-| 引擎 ID（别名） | 会话历史直读机制 | 沙箱与多轮续聊 | 图片审阅机制 | 单次 `model` 覆盖 | 工作区外只读路径 |
+| 引擎 ID（别名） | 会话历史直读机制 | 沙箱、三档路由与多轮续聊 | 图片审阅机制 | 单次 `model` 覆盖 | 工作区外只读路径 |
 |---|---|---|---|---|---|
-| `codex` | 直读 `~/.codex` SQLite WAL 双库 | `codex exec` 原生 `read-only` / `workspace-write` + `codex exec resume` | 原生 CLI 附件（`-i`） | 支持（`-m`） | 支持（`read-only` 沙箱默认可读本机非禁区路径，提示词自动告知） |
-| `antigravity` (`agy`) | 直读 `conversation_summaries.db` + 实时 `transcript.jsonl` + Artifacts | Apple `EQHXZ8M8AV` 代码签名核验 + macOS S2 Seatbelt + `agy --resume` | 多模态工具读取（Seatbelt 只读放行 + `read_file`） | 支持（`--model`） | 支持（Seatbelt 显式只读放行） |
-| `claude_code` (`claude`) | 直读 `~/.claude/projects/*/*.jsonl`（按事件内真实 `cwd` 匹配中文路径） | macOS S2 Seatbelt + `--permission-mode plan` 只读工具白名单 + `claude -r` | 多模态工具读取（`--add-dir` + Seatbelt 只读 + `Read`） | 支持（`--model`） | 支持（`--add-dir` + Seatbelt 只读） |
-| `deepseek` (`dsh`) | 明文 JSONL 原生直读；压缩 `.zstd` 历史自动调用 Python 3.14+ 标准库 / 本机 Node ≥22.15 / `zstd` CLI 解码 | `dsh --profile headless --json` 原生 `read-only` / `workspace-write` + `--session-id` | 不支持（传图片时显式报 `unsupported_capability`） | 不支持（由 profile 决定，传参显式报错） | `read-only` 下不支持显式传外部 `focus_files`（隐式关联目录自动跳过放行，不阻塞主目录调用） |
-| 自定义 CLI (`harnesses.json`) | 可选 `sessions_jsonl_dir` 明文 JSONL 直读 | **仅在具备受验证 macOS S2 Seatbelt（`sandbox-exec`）时启用**（非 macOS 或缺失时拒绝执行） | 不支持（传参显式报错） | 配置 `model_flag` 时支持 | 支持（Seatbelt 显式只读放行） |
+| `codex` | 零拷贝直读 `~/.codex` SQLite WAL + 倒序 `LIMIT` | 原生 `read-only` / `workspace-write` + `-c model_reasoning_effort` + `--no-subagents` + `exec resume` | 原生 CLI 附件（`-i`） | 支持（`-m`） | 支持（提示词自动告知） |
+| `antigravity` (`agy`) | 零拷贝直读 `conversation_summaries.db` + 尾部快读 `transcript.jsonl` + Artifacts | Apple `EQHXZ8M8AV` `(inode,mtime)` 安全签名缓存 + macOS S2 Seatbelt + `--effort` 分档 + `--resume` | 多模态工具读取（Seatbelt 只读放行 + `read_file`） | 支持（`--model`） | 支持（Seatbelt 显式只读放行） |
+| `claude_code` (`claude`) | 带 mtime 头缓存直读 `~/.claude/projects/*/*.jsonl`（按真实 `cwd` 匹配中文路径） | macOS S2 Seatbelt + `--permission-mode plan` 只读工具白名单 + `claude -r` | 多模态工具读取（`--add-dir` + Seatbelt 只读 + `Read`） | 支持（`--model`） | 支持（`--add-dir` + Seatbelt 只读） |
+| `deepseek` (`dsh`) | 明文 JSONL 直读；压缩 `.zstd` 头单次批量 Node / Python 3.14+ / `zstd` 解码 + mtime 缓存 | `dsh --profile headless --json` 原生 `read-only` / `workspace-write` + `--session-id` | 不支持（显式报 `unsupported_capability`） | 不支持（显式报错） | `read-only` 下不支持显式传外部 `focus_files` |
+| 自定义 CLI (`harnesses.json`) | 可选 `sessions_jsonl_dir` 带缓存 JSONL 直读 | **仅在具备受验证 macOS S2 Seatbelt（`sandbox-exec`）时启用**（非 macOS 或缺失时 fail-closed 拒绝） | 不支持（显式报错） | 配置 `model_flag` 时支持 | 支持（Seatbelt 显式只读放行） |
 
-### 11 个标准 MCP 工具与副作用边界速查
+### 16 个标准 MCP 工具与副作用边界速查
 
-| 工具名 | 核心作用 | `readOnlyHint` | `openWorldHint` | 实际写入范围（项目文件 / 0600 账本 / 隔离 Worktree） |
+| 工具名 | 核心作用 | `readOnlyHint` | `openWorldHint` | 实际写入范围（项目文件 / 0600 账本 / 隔离沙箱） |
 |---|---|---|---|---|
-| `bridge_status` | 探测全部已注册软件状态（区分 CLI 可用性与 DSH Zstd 解码能力）、关联目录组、置顶数与时间线 | `true` | `false` | **不修改项目文件与业务记录**（首次连接时初始化/核验本机 `0600` 账本表结构） |
-| `peer_sync_context` | 免交接词拉取单端或全网（`from_runtime="all"`）最新会话、最多 25 条置顶共识、收件箱与磁盘漂移 | `false` | `false` | **项目文件零写入**；`mark_inbox_read=true`（默认）时仅更新本机 `0600` 账本收件箱已读状态 |
-| `peer_audit` | 呼叫指定对端软件在只读沙箱内做 P0/P1/P2 独立审计（自动注入最多 25 条置顶硬约束） | `true` | `true` | **项目文件零写入**；向目标模型发送脱敏上下文并在 `0600` 账本及对端会话留痕 |
-| `peer_optimize` | 对当前成果不满意时，呼叫对端在只读沙箱内独立诊断并回传 1–3 套优化方案 | `true` | `true` | **项目文件零写入**；向目标模型发送脱敏上下文并在 `0600` 账本及对端会话留痕 |
-| `peer_reply` | 基于**同项目组** `exchange_id` 进行多轮追问或复核（优先原生续聊，回退时由 `native_session_resumed` 与 `resumed_from_session` 明示） | `true` | `true` | **项目文件零写入**；跨未绑定项目的 `exchange_id` 直接拒绝访问 |
-| `peer_panel` | 基于冻结上下文快照并发会诊（默认召集全部 `available=true` 非宿主对端；显式传参支持 1~6 个非宿主对端并自动隔离单端失败） | `true` | `true` | **项目文件零写入**；单端故障记入 `failed_runtimes` 并在 `0600` 账本记录汇总与子会话 |
-| `peer_try_in_worktree` | 基于当前 `HEAD` 创建独立 detach Git 工作树，让对端在隔离目录试改并返回 SHA-256 指纹与 Diff | `false` | `true` | **主工作区文件零写入**；仅写入新建隔离 Git Worktree、`0600` 账本与共享 Git 工作树元数据 |
-| `peer_pin_memory` | 管理同项目组共享记忆板：支持 `constraint` / `decision`（默认）/ `milestone` / `note` 四类，默认 `action="list"` | `false` | `false` | **项目文件零写入**；仅写入本机 `0600` 账本（`add`/`list` 全部带证据围栏，`remove` 校验项目归属） |
-| `peer_send_message` | 向指定软件或 `*`（全体对端广播）投递异步交接便签，按接收软件独立记录已读状态 | `false` | `false` | **项目文件零写入**；仅写入本机 `0600` 账本 |
-| `peer_link_workspaces` | 将同一逻辑项目的多个平行关联目录绑定/解绑/查询（默认 `action="list"`） | `false` | `false` | **项目文件零写入**；仅写入本机 `0600` 账本 |
-| `peer_search_history` | 按关键词跨同项目组全部已接入软件会话、置顶共识板与共享账本检索历史讨论 | `true` | `false` | **不修改项目文件与业务记录**（结果全量脱敏并加围栏；首次连接时核验 `0600` 账本元数据） |
+| `peer_delegate` | 按《5+3 施工契约》在统一隔离区（Git 水合环境 / 非 Git APFS 副本）派单施工，并在 Seatbelt 内独立执行 `verify_cmds` 与边界校验自动打回（支持 `code`/`prose`、`task_slug`、`stack_on`、`background`） | `false` | `true` | **主工作区零写入**；仅操作隔离沙箱目录与本机 `0600` 账本/运行日志 |
+| `peer_elevate` | 留在当前窗口（如 Codex）原地召唤主创引擎（默认 `antigravity`）接管重塑粗糙网页/交互/文案：无头 Chrome 双视口真图体检 → 注入 UI/UX 标尺重构 → 按需同沙箱唤醒 `codex` 补后端字段 → 零报错零溢出复验 | `false` | `true` | **主工作区零写入**；临时截图仅存于隔离沙箱内，合入或丢弃时整棵物理清除，无头 Chrome Profile 当场即焚 |
+| `peer_iterate` | 对指定 `task_slug` 在**同一隔离沙箱**通过原生 `resume` 继续可写返工或微调并重跑硬门禁（支持主脑自动复核与用户多轮打磨） | `false` | `true` | **主工作区零写入**；仅更新对应隔离沙箱与 `0600` 账本 |
+| `peer_apply` | 管理隔离工单收口与零垃圾回收：`list` 查看在途/可撤回单；`apply` 执行沙箱预追平 + 合体测试 + `0600` 备份后合入并当场删除沙箱与临时截图；`discard` 丢弃清理；`undo` 无损撤回并消费备份；`gc` 清理过期缓存 | `false` | `false` | `list`/`discard`/`gc` 主工作区零写入；仅显式 `apply` / `undo` 经冲突与指纹核验后原子更新主工作区目标文件 |
+| `bridge_status` | 毫秒级并行 SWR 探测全部已注册软件状态与模型、短别名、在途施工单、父子嵌套仓活跃度、未读数与后台任务数 | `true` | `false` | **不修改项目文件与业务记录**（首次连接初始化/核验 `0600` 账本与探测缓存） |
+| `peer_sync_context` | 零拷贝紧凑上下文同步：拉取单端或全网最新会话、实时 `AGENTS.md` 摘要、在途工单、置顶共识、未读信箱与 Git 漂移校准 | `false` | `false` | **项目文件零写入**；`mark_inbox_read=true`（默认）时仅更新本机 `0600` 账本收件箱已读状态 |
+| `peer_audit` | 呼叫指定对端软件在只读沙箱内做 P0/P1/P2 独立审计（支持三档 `depth`、AST 符号级切片预内联、反幻觉证据校验与 `async_mode`） | `true` | `true` | **项目文件零写入**；向目标模型发送脱敏上下文并在 `0600` 账本及对端会话留痕 |
+| `peer_optimize` | 对当前成果不满意时，呼叫对端在只读沙箱内输出优化方案或 `output_mode="prose"` 纯自然语言改写原稿 | `true` | `true` | **项目文件零写入**；向目标模型发送脱敏上下文并在 `0600` 账本及对端会话留痕 |
+| `peer_reply` | 基于同项目组 `exchange_id`（支持 `"latest"` 免记随机码）纯增量 Delta Diff 原生只读续聊复核 | `true` | `true` | **项目文件零写入**；跨未绑定项目的 `exchange_id` 直接拒绝访问 |
+| `peer_panel` | 基于冻结预内联快照并发会诊（1~6 个非宿主对端，隔离单端故障，输出共识与分歧矩阵，支持 `depth` 与 `async_mode`） | `true` | `true` | **项目文件零写入**；单端故障记入 `failed_runtimes` 并在 `0600` 账本记录汇总与子会话 |
+| `peer_try_in_worktree` | 向后兼容 v4 Dirty-Aware 隔离 Git 工作树试改（`run`）、带 `0600` 回退补丁合入（`apply`）与丢弃（`discard`） | `false` | `true` | `run`/`discard` **主工作区零写入**；仅显式 `action="apply"` 经漂移校验并落盘 `0600` 仓外备份后合入主工作区 |
+| `peer_pin_memory` | 管理跨软件共享记忆板：支持 `add` / `upsert` / `batch_upsert` / `list` / `remove`、`project`/`global` 双层作用域与可选 `ttl_hours` | `false` | `false` | **项目文件零写入**；仅写入本机 `0600` 账本（全输出带证据围栏，`remove` 严格校验项目归属） |
+| `peer_send_message` | 向指定软件或 `*`（全体对端广播）投递 `project`/`global` 异步交接便签，按接收端独立已读并触发未读脉冲 | `false` | `false` | **项目文件零写入**；仅写入本机 `0600` 账本 |
+| `peer_link_workspaces` | 绑定/解绑平行关联目录（`link`/`unlink`/`list`）及注册/管理项目短别名（`alias`/`unalias`/`aliases`） | `false` | `false` | **项目文件零写入**；仅写入本机 `0600` 账本 |
+| `peer_search_history` | 并发极速按关键词跨同项目组全部已接入软件会话、置顶共识板与共享账本检索历史讨论 | `true` | `false` | **不修改项目文件与业务记录**（结果全量脱敏并加围栏） |
+| `peer_jobs` | 列出或查询脱离父进程的异步后台任务状态、阶段心跳日志与最终结果（带孤儿 PID 存活自愈与 `wait_sec` 短轮询） | `true` | `false` | **不修改项目文件与业务记录**；严格按项目组校验 `job_id` 归属 |
 
 ---
 
 ## 四、技术框架：哪些由代码执行，哪些由模型处理？
 
-Threadline 的核心工程原则是**严格拆分 AI 认知判断与确定性系统工程**——任何关乎安全、隐私、存储解析、并发隔离与状态一致性的职责绝不交给模型“自觉遵守”，全部由零第三方依赖的 **Python 3 标准库代码**硬性兜底：
+Threadline 的核心工程原则是**严格拆分 AI 认知判断与确定性系统工程**——任何关乎安全、隐私、缓存失效校验、存储解析、并发隔离、证据核验与状态一致性的职责绝不交给模型“自觉遵守”，全部由零第三方依赖的 **Python 3 标准库代码**硬性兜底：
 
 ![Threadline 技术框架与职责边界：确定性 Python 标准库代码 vs 各端原生 AI 模型](docs/assets/threadline-ai-vs-code.png)
-
-- **实机自举验收证据（Dogfooding）**：在 v3 升级收尾阶段，直接用本总线发起 **Antigravity → Codex 连续 6 轮同会话深度独立审计与复核**（全程原生 `codex exec resume` 续接同一线程，从首轮检出并逐轮闭环 2 项 P0 + 多项 P1/P2 边界缺口，第 6 轮达成 `resolution_status: "resolved", remaining_items: []`），并完成反向 **Codex → Antigravity** 沙箱两轮实测与 **18/18 离线全量回归单测**（含 `README.md` 与 `mcp_server.py` 11 项安全注解自动一致性校验）。
 
 ---
 
@@ -95,43 +107,24 @@ python3 -B scripts/install_local_mcp.py --dry-run
 python3 -B scripts/install_local_mcp.py
 ```
 
-### 2. 零代码扩展自定义 CLI（`~/.local/share/threadline/harnesses.json`）
-
-```json
-{
-  "harnesses": [
-    {
-      "id": "gemini_cli",
-      "label": "Google Gemini CLI",
-      "executable": "/opt/homebrew/bin/gemini",
-      "ro_args": ["-p", "--sandbox"],
-      "rw_args": ["-p", "--approval-mode", "auto_edit"],
-      "model_flag": "--model",
-      "resume_flag": "--resume",
-      "prompt_via": "stdin",
-      "state_subpath": ".gemini-cli",
-      "sessions_jsonl_dir": "~/.gemini-cli/sessions"
-    }
-  ]
-}
-```
-
-### 3. 常用命令与全量回归测试
+### 2. 常用命令与全量回归测试
 
 ```bash
-# 1. 离线全量单测（零账号、零网络，含 README ↔ MCP 安全注解自动一致性校验）
+# 1. 离线全量单测（零账号、零网络，含 README ↔ MCP 16 项安全注解一致性与零垃圾 GC 校验）
 python3 -B scripts/check.py
 
-# 2. 查看本机全网多引擎状态、能力矩阵与跨软件时间线
-python3 -B -m threadline.cli status --workspace /path/to/project
+# 2. 本机实机 Codex -> Antigravity 原地网页视觉实拍救场与零残留探针
+python3 -B scripts/live_probe.py --mode elevate-ui --depth fast --host codex --target antigravity
 
-# 3. 置顶一条跨所有软件必须共同遵守的项目硬约束
-python3 -B -m threadline.cli pin --action add --category constraint --title "模板红线" --content "严禁改动统一版式与列宽" --workspace /path/to/project
+# 3. 本机实机 Antigravity -> Codex 契约施工监工闭环探针
+python3 -B scripts/live_probe.py --mode delegate-loop --depth fast --host antigravity --target codex
 
-# 4. 本机实机两轮连续对话探针（Round 1 只读审计 + Round 2 peer_reply 原生续聊复核）
-python3 -B scripts/live_probe.py --mode roundtrip --host antigravity --target codex
+# 4. 本机实机两轮只读连续对话探针
+python3 -B scripts/live_probe.py --mode roundtrip --depth fast --host antigravity --target codex
 ```
 
-- 产品需求与验收文档：[docs/PRD-v3-universal-mesh.md](docs/PRD-v3-universal-mesh.md)
+- v5 前店后厂隔离监工 PRD：[docs/PRD-v5-supervised-delegation.md](docs/PRD-v5-supervised-delegation.md)
+- v4 100× 优化 PRD 与实测指标：[docs/PRD-v4-100x.md](docs/PRD-v4-100x.md)
+- v3 通用总线 PRD：[docs/PRD-v3-universal-mesh.md](docs/PRD-v3-universal-mesh.md)
 - 历史版本归档：原 v1 网页工单台与 9 角色编排系统（含 718 项回归）完整封存于 `archive/v1-workbench` 分支。
 - 许可证：[MIT](LICENSE)

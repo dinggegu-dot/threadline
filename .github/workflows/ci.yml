@@ -11,7 +11,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   macos-regression:
-    runs-on: macos-15
+    # ARM64 容量不足时，可在下一次 PR 推送前加 ci-macos-intel 标签。主干仍在 ARM64 上验证。
+    runs-on: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-macos-intel') && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

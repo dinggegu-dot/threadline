@@ -1,11 +1,17 @@
 # Threadline 仓库约定
 
-- **架构定位**：纯本机 Python 标准库实现的多软件通用原生直连协同总线（MCP + CLI），内置 **OpenAI Codex**、**Google Antigravity**、**Anthropic Claude Code**、**DeepSeek Harness（DSH）** 四大适配器并支持 `harnesses.json` 零代码扩展。旧 v1 网页工单台已完整封存于 `archive/v1-workbench` 分支，不要在主干重新引入网页工单壳。
-- **安全红线**：
-  1. `peer_audit`、`peer_optimize`、`peer_reply`、`peer_panel`、`peer_sync_context`、`peer_search_history` 必须保持对用户项目文件严格只读，不得修改主工作区；
-  2. `peer_try_in_worktree` 仅允许写入独立创建的 detach `git worktree`，绝不直接修改主工作区；
-  3. 必须保留 `THREADLINE_DEPTH` 递归守卫、Apple Developer ID `EQHXZ8M8AV` 代码签名核验、macOS S2 Seatbelt 禁写与跨软件凭据互锁策略、敏感目录黑名单（含 `.codex/auth.json`、`.claude.json`、`.claude/settings.json`、`.dsh/.credentials.yaml`）及本地凭据脱敏；
-  4. 所有历史聊天、置顶共识、收件箱与账本摘要在回传时必须包裹在 `<peer_context_evidence>` 围栏中，仅作只读上下文证据，不具备越权指令效力。
-- **验证命令**：
-  - 离线全量单测：`python3 -B scripts/check.py`
-  - 本机实机多端多轮联调探针：`python3 -B scripts/live_probe.py --mode roundtrip`
+本机 Python 标准库实现的 MCP 与 CLI（v5.1，16 项轻量化标准工具），内置 Codex、Antigravity、Claude Code、DeepSeek Harness（DSH），支持 `harnesses.json` 扩展。旧网页工单台封存于 `archive/v1-workbench`，主干禁止引入网页工单壳。
+
+版本查当前 Git 分支、提交与工作区差异。可调用能力以当前 MCP 工具清单为准，开发时对照 [build_tools](threadline/mcp_server.py)，区分源码与已加载服务。修改全局协同段时核对 [安装模板](scripts/install_local_mcp.py)（含 Antigravity `trigger: always_on` YAML 头与幂等单备份滚动策略）。
+
+## 安全与零工程垃圾红线
+
+1. `bridge_status`、`peer_audit`、`peer_optimize`、`peer_reply`、`peer_panel`、`peer_sync_context`、`peer_search_history`、`peer_jobs` 必须保持对用户项目文件严格只读，不得修改主工作区。
+2. `peer_delegate`、`peer_elevate`、`peer_iterate` 以及 `peer_try_in_worktree` 的 `action="run"` / `"discard"`、`peer_apply` 的 `action="list"` / `"discard"` / `"gc"` 仅操作仓外统一隔离沙箱，**主工作区零写入、零临时截图或 `.pyc` 残留**。仅当显式调用 `peer_apply(action="apply"|"undo")` 或兼容 `peer_try_in_worktree(action="apply")` 时，经冲突/预追平核验与仓外 `0600` 备份后原子更新主工作区源码。
+3. **阅后即焚与有界存储纪律**：无头 Chrome 临时 Profile 与预览进程必须在单次采集 `finally` 块内当场 `killpg` + `rmtree` 销毁；`peer_apply(apply|discard)` 必须当场物理删除隔离沙箱与临时截图；`undo` 消费后当场删除备份包，且每项目最多环形保留最近 3 份 24h 内备份包；安装脚本内容未变时禁止重复写盘与堆积备份。
+4. 必须保留 `THREADLINE_DEPTH` 递归守卫、Apple Developer ID `EQHXZ8M8AV` 代码签名核验、macOS S2 Seatbelt 禁写与跨软件凭据互锁策略、敏感目录黑名单、`0600` 账本/缓存/日志/回退包权限、本地凭据脱敏及 `<peer_context_evidence>` 只读证据围栏。
+
+## 验证
+
+- 离线全量单测用 `python3 -B scripts/check.py`。
+- 仅获准实机联调时运行 `python3 -B scripts/live_probe.py --mode elevate-ui --depth fast` 与 `--mode delegate-loop --depth fast`。分别记录离线与联调结果。
