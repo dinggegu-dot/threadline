@@ -286,7 +286,7 @@ def build_tools(registered_runtimes: tuple[str, ...] = ("codex", "antigravity", 
                 "required_cases": {**str_arr, "description": "必测新场景"},
                 "focus_files": str_arr,
                 "output_mode": {"type": "string", "enum": list(VALID_OUTPUT_MODES)},
-                "auto_fix_rounds": {"type": "integer", "minimum": 0, "maximum": 3},
+                "auto_fix_rounds": {"type": "integer", "minimum": 0, "maximum": 2},
                 "stack_on": {"type": "string"},
                 "allow_overlap": bool_opt,
                 "include_dirty": bool_opt,
@@ -348,7 +348,7 @@ def build_tools(registered_runtimes: tuple[str, ...] = ("codex", "antigravity", 
                 "backend_notes": {"type": "string"},
                 "verify_cmds": str_arr,
                 "auto_coop": bool_opt,
-                "auto_fix_rounds": {"type": "integer", "minimum": 0, "maximum": 3},
+                "auto_fix_rounds": {"type": "integer", "minimum": 0, "maximum": 2},
                 "visual_check": bool_opt,
                 "include_dirty": bool_opt,
                 "background": bool_opt,
@@ -426,6 +426,35 @@ def _validate_tool_args(spec: dict[str, Any], args: dict[str, Any]) -> None:
                         raise ValueError(f"参数 {key}[{idx}] 必须为对象")
 
 
+_MAX_TOOL_BYTES = 32768
+
+
+def _tool_text(payload: dict[str, Any]) -> str:
+    """超限时按字段裁剪，保留完整 JSON、状态和可追溯 ID，不切断证据围栏。"""
+    def encode(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    raw = encode(payload)
+    if len(raw.encode("utf-8")) <= _MAX_TOOL_BYTES:
+        return raw
+    compact: dict[str, Any] = {"truncated": True}
+    priority = ("error", "message", "status", "exchange_id", "job_id", "task_slug", "action",
+                "applied", "undone", "discarded", "sandbox_cleaned", "gate_report", "inbox_pulse")
+    for key in dict.fromkeys((*priority, *payload)):
+        if key not in payload or key == "truncated":
+            continue
+        value = payload[key]
+        if key == "gate_report" and isinstance(value, dict):
+            value = {k: value[k] for k in ("passed", "circuit_breaker", "auto_bounces_used", "visual_passed") if k in value}
+        if isinstance(value, str) and len(value) > 2000 and "<peer_context_evidence>" not in value:
+            value = value[:2000] + "…"
+        if len(encode(value).encode("utf-8")) <= 8192:
+            compact[key] = value
+            if len(encode(compact).encode("utf-8")) > _MAX_TOOL_BYTES:
+                del compact[key]
+    return encode(compact)
+
+
 def _rpc_error(identifier: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": identifier, "error": {"code": code, "message": message}}
 
@@ -454,7 +483,7 @@ class McpSession:
         if spec is None:
             return {
                 "isError": True,
-                "content": [{"type": "text", "text": json.dumps({"error": f"unknown_tool: {name}"}, ensure_ascii=False)}],
+                "content": [{"type": "text", "text": _tool_text({"error": f"unknown_tool: {name}"})}],
             }
         try:
             _validate_tool_args(spec, args)
@@ -657,17 +686,17 @@ class McpSession:
                 raise ValueError(f"unknown_tool: {name}")
             return {
                 "isError": False,
-                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}],
+                "content": [{"type": "text", "text": _tool_text(payload)}],
             }
         except DriverInvocationError as exc:
             return {
                 "isError": True,
-                "content": [{"type": "text", "text": json.dumps({"error": exc.code, "message": str(exc), "detail": exc.detail}, ensure_ascii=False, separators=(",", ":"))}],
+                "content": [{"type": "text", "text": _tool_text({"error": exc.code, "message": str(exc), "detail": exc.detail})}],
             }
         except (KeyError, ValueError, TypeError, RuntimeError, OSError) as exc:
             return {
                 "isError": True,
-                "content": [{"type": "text", "text": json.dumps({"error": type(exc).__name__, "message": str(exc)}, ensure_ascii=False, separators=(",", ":"))}],
+                "content": [{"type": "text", "text": _tool_text({"error": type(exc).__name__, "message": str(exc)})}],
             }
 
     def dispatch(self, request: Any) -> dict[str, Any] | None:

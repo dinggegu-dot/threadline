@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+import fcntl
+from functools import wraps
 import json
 import os
 from pathlib import Path
@@ -33,13 +36,11 @@ from .git_truth import (
     _snapshot_main_dirty_digest,
     apply_worktree_changeset,
     capture_workspace_snapshot,
-    cleanup_stale_worktrees,
     collect_disk_truth,
     compute_delta_since_snapshot,
     compute_worktree_changeset,
     create_isolated_worktree,
     find_git_root,
-    remove_isolated_worktree,
 )
 from .ledger import VALID_PIN_CATEGORIES, VALID_SCOPES, BridgeLedger
 from .readers import latest_session_header, latest_session_snapshot, search_sessions
@@ -54,7 +55,7 @@ from .sandbox import (
     run_isolated_verify_cmds,
     undo_applied_bundle,
 )
-from .visual_probe import capture_visual_reality
+from .visual_probe import NoPreviewEntry, capture_visual_reality
 from .worker import read_recent_run_events, spawn_detached_job
 
 
@@ -243,6 +244,15 @@ def _verify_findings_evidence(
     }
 
 
+def _sandbox_operation(method):
+    """每次调用独立管理锁和新沙箱；登记成功后由账本接管生命周期。"""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with ExitStack() as resources:
+            return method(self, *args, _resources=resources, **kwargs)
+    return guarded
+
+
 class BridgeService:
     """面向 MCP 与 CLI 的统一 N×N 多软件极速直连协同服务（v4.0.0）。"""
 
@@ -378,20 +388,40 @@ class BridgeService:
                     return "codex"
         return self._default_peer(ws, linked)
 
+    def _lock_sandbox(self, resources: ExitStack, head: dict[str, Any], ws: Path, linked: tuple[Path, ...]) -> Path:
+        """同一工单的返工、丢弃与合入互斥，其他工单可并行。"""
+        root = Path(head["worktree_path"])
+        if root.parent.resolve() != self.paths.worktrees_dir.resolve() or root.is_symlink():
+            raise ValueError("工单路径不属于受管隔离区")
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        resources.callback(os.close, fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("该隔离区正在返工或收口，请稍后重试") from exc
+        current = self.ledger.resolve_delegation_head(ws, head["id"], linked_workspaces=linked)
+        if current["id"] != head["id"] or current["status"] in {"applied", "undone", "discarded"}:
+            raise ValueError("工单已更新或结单，请重新核对")
+        return root.resolve()
+
     def _run_storage_gc(self, ws: Path, linked: tuple[Path, ...] = ()) -> dict[str, int]:
         """执行全链路有界环形垃圾回收：清悬空沙箱/截图、淘汰超额(>3)或超期(>24h)备份、裁日志并截断 SQLite WAL。"""
-        active_heads = self.ledger.list_delegation_heads(ws, linked_workspaces=linked, include_closed=False, limit=40)
-        active_sbs = {str(h["worktree_path"]) for h in active_heads if h.get("worktree_path")}
-        fs_stats = prune_threadline_storage(
-            worktrees_dir=self.paths.worktrees_dir,
-            backups_dir=self.paths.backups_dir,
-            runs_dir=self.paths.runs_dir,
-            active_sandbox_paths=active_sbs,
-            max_sandbox_age_hours=12.0,
-            max_undo_per_project=3,
-            max_undo_age_hours=24.0,
-            max_run_logs=15,
-        )
+        # GC 扫描的是全局目录，必须保护所有项目的活跃单，不能只取当前项目最近几条。
+        active_sbs = self.ledger.active_sandbox_paths()
+        try:
+            fs_stats = prune_threadline_storage(
+                worktrees_dir=self.paths.worktrees_dir,
+                backups_dir=self.paths.backups_dir,
+                runs_dir=self.paths.runs_dir,
+                active_sandbox_paths=active_sbs,
+                max_sandbox_age_hours=12.0,
+                max_undo_per_project=3,
+                max_undo_age_hours=24.0,
+                max_run_logs=15,
+            )
+        except BlockingIOError:
+            # 合入或撤回可能已成功，不要因后台回收争锁而向宿主误报失败。
+            fs_stats = {"gc_deferred": 1}
         db_stats = self.ledger.compact_and_checkpoint(max_finished_jobs=50)
         return {**fs_stats, **db_stats}
 
@@ -502,13 +532,17 @@ class BridgeService:
                 stage="spawning",
             )
             job_id = job["job_id"]
-            worker_pid, log_path = spawn_detached_job(
-                self.paths,
-                job_id=job_id,
-                host_runtime=self.host_runtime,
-                method_name=method_name,
-                method_kwargs=dict(method_kwargs or {}),
-            )
+            try:
+                worker_pid, log_path = spawn_detached_job(
+                    self.paths,
+                    job_id=job_id,
+                    host_runtime=self.host_runtime,
+                    method_name=method_name,
+                    method_kwargs=dict(method_kwargs or {}),
+                )
+            except Exception:
+                self.ledger.update_job(job_id, status="failed", stage="spawn_failed", error={"code": "spawn_failed"})
+                raise
             self.ledger.update_job(
                 job_id,
                 status="running",
@@ -1761,6 +1795,7 @@ class BridgeService:
     # ------------------------------------------------------------------
     # 8. peer_try_in_worktree：Dirty-Aware 隔离试改 + 安全合入（apply）与丢弃（discard）闭环
     # ------------------------------------------------------------------
+    @_sandbox_operation
     def peer_try_in_worktree(
         self,
         workspace: str | Path | None = None,
@@ -1776,6 +1811,7 @@ class BridgeService:
         depth: str = "standard",
         async_mode: bool = False,
         timeout_sec: int = 240,
+        _resources=None,
     ) -> dict[str, Any]:
         ws = self._resolve_workspace(workspace)
         linked = self._linked_for(ws)
@@ -1798,15 +1834,17 @@ class BridgeService:
                 raise ValueError(f"未找到对应的隔离试改记录：{target_ex_id}")
             if not self.ledger.workspace_in_group(ex["workspace"], ws, linked_workspaces=linked):
                 raise ValueError(f"拒绝跨项目操作隔离试改：{ex['id']} 不属于当前工作区或关联项目组")
+            if find_git_root(Path(ex["workspace"])) != repo_root:
+                raise ValueError("拒绝将试改写入不同的关联仓库")
             wt_str = str(ex.get("worktree_path") or "")
             if not wt_str or not Path(wt_str).is_dir():
                 raise ValueError(f"隔离工作树目录已不存在或已被清理：{wt_str}")
-            wt_path = Path(wt_str)
+            wt_path = self._lock_sandbox(_resources, ex, ws, linked)
             snap = ex.get("snapshot") or {}
             base_sha = str(snap.get("base_sha") or "HEAD")
 
             if norm_action == "discard":
-                remove_isolated_worktree(repo_root, wt_path)
+                remove_isolated_sandbox(repo_root, wt_path)
                 self.ledger.update_exchange_status(ex["id"], "discarded")
                 return {
                     "action": "discard",
@@ -1815,6 +1853,8 @@ class BridgeService:
                     "discarded": True,
                 }
 
+            if compute_worktree_changeset(wt_path, base_sha=base_sha)["digest"] != ex.get("worktree_digest"):
+                raise ValueError("隔离试改内容已变化，请重新核对")
             apply_res = apply_worktree_changeset(
                 repo_root,
                 wt_path,
@@ -1827,7 +1867,7 @@ class BridgeService:
             if apply_res.get("applied"):
                 self.ledger.update_exchange_status(ex["id"], "applied")
                 if cleanup:
-                    remove_isolated_worktree(repo_root, wt_path)
+                    remove_isolated_sandbox(repo_root, wt_path)
             return {
                 "action": "apply",
                 "exchange_id": ex["id"],
@@ -1872,8 +1912,6 @@ class BridgeService:
                 ),
             )
 
-        # 顺带静默回收超期 72 小时孤儿 worktree
-        cleanup_stale_worktrees(self.paths.worktrees_dir, max_age_hours=12.0)
         self._run_storage_gc(ws, linked)
 
         fenced_ctx, main_disk, _ = self._build_handoff_packet(ws, (), inline_focus=False, depth=norm_depth)
@@ -1881,12 +1919,13 @@ class BridgeService:
         main_dirty_count = len(main_disk.get("dirty_files") or [])
         main_dirty_digest = _snapshot_main_dirty_digest(repo_root)
 
-        wt_name = f"{repo_root.name}-{target}-{int(time.time())}-{os.getpid()}"
+        wt_name = f"{repo_root.name}-{target}-{time.time_ns()}-{os.getpid()}"
         wt_dest = self.paths.worktrees_dir / wt_name
         wt_path, base_sha = create_isolated_worktree(
             repo_root, wt_dest, include_dirty=include_dirty, home=self.paths.home
         )
 
+        _resources.callback(remove_isolated_sandbox, repo_root, wt_path)
         prompt = (
             f"你正在隔离的 Git Worktree（{wt_path}）中为用户的项目试改一个可对比版本（档位={norm_depth}）。"
             "你的改动绝对不会影响用户主工作区，用户将在审阅 Diff 后决定是否一键合入。\n\n"
@@ -1931,6 +1970,7 @@ class BridgeService:
                 "include_dirty": include_dirty,
             },
         )
+        _resources.pop_all()
         baseline_note = (
             f"隔离工作树已自动携带主工作区 {main_dirty_count} 项未提交改动并建立独立基线（{base_sha[:10]}），Changeset 仅包含对端新增修改。"
             if (main_dirty_count and include_dirty) else (
@@ -2500,6 +2540,8 @@ class BridgeService:
             if run.session_id:
                 curr_resume = run.session_id
 
+            if load_sandbox_metadata(sb_root) != sb_meta:
+                raise ValueError("执行期间隔离区元数据已变化")
             last_cs = compute_sandbox_changeset(sb_root, sb_meta)
             last_scope = check_file_scope_and_locks(
                 sb_root,
@@ -2594,6 +2636,7 @@ class BridgeService:
             "total_duration_ms": total_duration_ms,
         }
 
+    @_sandbox_operation
     def peer_delegate(
         self,
         workspace: str | Path | None = None,
@@ -2619,6 +2662,7 @@ class BridgeService:
         depth: str = "standard",
         timeout_sec: int = 240,
         _progress_cb=None,
+        _resources=None,
     ) -> dict[str, Any]:
         """按《5+3 施工契约》在统一隔离区（Git 水合或非 Git APFS）派单施工，并自动执行第 1 层实测硬门禁打回。"""
         ws = self._resolve_workspace(workspace)
@@ -2627,7 +2671,7 @@ class BridgeService:
         norm_depth = normalize_depth(depth)
         norm_mode = normalize_output_mode(output_mode)
         slug = normalize_task_slug(task_slug, fallback_text=goal)
-        max_auto = max(0, min(3, int(auto_fix_rounds)))
+        max_auto = max(0, min(2, int(auto_fix_rounds)))
         linked = self._linked_for(ws)
         extras = validate_extra_read_paths(focus_files, home=self.paths.home)
         images = tuple(p for p in extras if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES)
@@ -2655,6 +2699,8 @@ class BridgeService:
         stack_sandbox_path: Path | None = None
         if stack_on and stack_on.strip():
             stack_head = self.ledger.resolve_delegation_head(ws, stack_on.strip(), linked_workspaces=linked, target_state="active")
+            if stack_head["status"] != "ready" or (stack_head.get("verify_report") or {}).get("passed") is not True:
+                raise ValueError("前序工单未通过硬门禁，不能堆叠施工")
             st_wt = str(stack_head.get("worktree_path") or "")
             if not st_wt or not Path(st_wt).is_dir():
                 raise ValueError(f"stack_on 指定的在途工单 {stack_on!r} 隔离区目录不存在：{st_wt}")
@@ -2726,19 +2772,27 @@ class BridgeService:
                 ),
             )
 
-        cleanup_stale_worktrees(self.paths.worktrees_dir, max_age_hours=12.0)
         self._run_storage_gc(ws, linked)
 
-        sb_name = f"{primary_root.name}-{slug}-{int(time.time())}-{os.getpid()}"
+        sb_name = f"{primary_root.name}-{slug}-{time.time_ns()}-{os.getpid()}"
         sb_dest = self.paths.worktrees_dir / sb_name
-        sb_meta = create_isolated_sandbox(
-            ws,
-            sb_dest,
-            include_dirty=include_dirty,
-            stack_source_sandbox=stack_sandbox_path,
-            home=self.paths.home,
-        )
+        with ExitStack() as source_lock:
+            if stack_sandbox_path is not None:
+                src = self._lock_sandbox(source_lock, stack_head, ws, linked)
+                meta = load_sandbox_metadata(src)
+                if not meta or Path(meta["primary_root"]).resolve() != primary_root:
+                    raise ValueError("前序工单的沙箱元数据缺失或工作区不符")
+                if compute_sandbox_changeset(src, meta)["digest"] != stack_head.get("worktree_digest"):
+                    raise ValueError("前序工单验收后发生变化，请重新核对")
+            sb_meta = create_isolated_sandbox(
+                ws,
+                sb_dest,
+                include_dirty=include_dirty,
+                stack_source_sandbox=stack_sandbox_path,
+                home=self.paths.home,
+            )
         sb_root = Path(sb_meta["sandbox_root"]).resolve()
+        _resources.callback(remove_isolated_sandbox, ws, sb_root)
 
         # 组装 5+3 高信噪比《施工契约》
         disk = collect_disk_truth(ws, extra_read_paths=(*linked, *extras), max_diff_chars=3600)
@@ -2901,6 +2955,7 @@ class BridgeService:
             auto_fix_used=bounces_used,
         )
 
+        _resources.pop_all()
         rem_budget = max(0, max_auto - bounces_used)
         supervisor_guide = (
             f"硬门禁已通过（自动打回修补 {bounces_used} 轮，剩余自动返工额度 {rem_budget} 轮）。"
@@ -2939,6 +2994,7 @@ class BridgeService:
         }
         return self._attach_pulse(payload, ws, linked)
 
+    @_sandbox_operation
     def peer_iterate(
         self,
         workspace: str | Path | None = None,
@@ -2954,6 +3010,7 @@ class BridgeService:
         depth: str = "standard",
         timeout_sec: int = 240,
         _progress_cb=None,
+        _resources=None,
     ) -> dict[str, Any]:
         """在同一隔离沙箱与原生 resume 会话中继续可写返工/微调，并重新执行硬门禁校验。"""
         ws = self._resolve_workspace(workspace)
@@ -2967,29 +3024,25 @@ class BridgeService:
         sb_str = str(parent.get("worktree_path") or "")
         if not sb_str or not Path(sb_str).is_dir():
             raise ValueError(f"工单 {slug!r} 的隔离沙箱目录已不存在或已被清理：{sb_str}")
-        sb_root = Path(sb_str).resolve()
+        sb_root = Path(sb_str).resolve() if background else self._lock_sandbox(_resources, parent, ws, linked)
         sb_meta = load_sandbox_metadata(sb_root)
         if sb_meta is None:
-            # 兼容旧版 try_worktree 创建的 worktree
-            git_root = find_git_root(ws) or ws
-            sb_meta = {
-                "kind": "git_worktree",
-                "primary_root": str(git_root.resolve()),
-                "workspace": str(ws.resolve()),
-                "sandbox_root": str(sb_root),
-                "exec_cwd": str(sb_root),
-                "base_sha": str((parent.get("snapshot") or {}).get("base_sha") or "HEAD"),
-                "hydrated_links": [],
-                "tmp_dir": str(sb_root / ".threadline-tmp"),
-                "pycache_dir": str(sb_root / ".threadline-pycache"),
-            }
+            if parent["kind"] == "try_worktree":
+                raise ValueError("v4 试改单无 v5 验收元数据，请用 peer_try_in_worktree 收口或重新派单")
+            raise ValueError("工单缺少沙箱元数据，拒绝降级返工")
+        if Path(sb_meta["primary_root"]).resolve() != (find_git_root(ws) or ws).resolve():
+            raise ValueError("返工目标与当前工作区不符")
 
         spec = dict(parent.get("spec") or {})
         norm_mode = normalize_output_mode(spec.get("output_mode") or "code")
-        total_cap = int(spec.get("auto_fix_rounds", 2))
+        total_cap = max(0, min(2, int(spec.get("auto_fix_rounds", 2))))
         prev_auto_used = int(parent.get("auto_fix_used") or 0)
 
         if is_auto_review:
+            if (parent.get("verify_report") or {}).get("circuit_breaker") in {
+                "architectural_pushback", "env_blocked", "identical_error_no_progress"
+            }:
+                raise ValueError("自动返工已熔断，请先由用户决定下一步")
             if prev_auto_used >= total_cap:
                 raise ValueError(
                     f"工单 {slug!r} 累计自动返工次数已达上限（{prev_auto_used}/{total_cap}），请先向用户汇报并由用户决定下一步。"
@@ -2998,7 +3051,7 @@ class BridgeService:
             effective_max_auto = max(0, min(int(auto_fix_rounds), total_cap - prev_auto_used - 1))
             base_auto_increment = 1
         else:
-            effective_max_auto = max(0, min(2, int(auto_fix_rounds)))
+            effective_max_auto = max(0, min(total_cap - prev_auto_used, int(auto_fix_rounds)))
             base_auto_increment = 0
 
         target = self._resolve_target(parent["target_runtime"], ws, linked, output_mode=norm_mode)
@@ -3041,6 +3094,10 @@ class BridgeService:
 
         effective_cmds = [str(c).strip() for c in (verify_cmds if verify_cmds is not None else (spec.get("verify_cmds") or [])) if str(c).strip()]
         effective_locks = [str(s) for s in (verbatim_locks if verbatim_locks is not None else (spec.get("verbatim_locks") or [])) if isinstance(s, str) and s.strip()]
+        if is_auto_review:
+            # 自动复核可以增加验收项，但不能清空上轮契约来换取通过。
+            effective_cmds = list(dict.fromkeys([*(spec.get("verify_cmds") or []), *effective_cmds]))
+            effective_locks = list(dict.fromkeys([*(spec.get("verbatim_locks") or []), *effective_locks]))
         effective_touch = list(spec.get("touch_files") or [])
         effective_forbid = list(spec.get("forbidden_files") or [])
         spec["verify_cmds"] = effective_cmds
@@ -3094,6 +3151,15 @@ class BridgeService:
         run: PeerRunResult = supervised["run"]
         changeset = supervised["changeset"]
         gate_report = supervised["gate_report"]
+        if spec.get("visual_check", (parent.get("verify_report") or {}).get("visual_captured", False)):
+            spec["visual_check"] = True
+            visual = self._visual_probe_fn(
+                Path(sb_meta["exec_cwd"]), shots_dir=Path(sb_meta["tmp_dir"]) / "shots",
+                prefix="after", entry=spec.get("entry", ""), sandbox_meta=sb_meta, home=self.paths.home,
+            )
+            visual_ok = bool(visual.get("captured") and visual.get("passed"))
+            gate_report.update(visual_captured=bool(visual.get("captured")), visual_passed=visual_ok,
+                               after_issues=visual.get("issues") or [], passed=gate_report["passed"] and visual_ok)
         total_auto_used = prev_auto_used + base_auto_increment + int(gate_report["auto_bounces_used"])
         status_str = "ready" if gate_report["passed"] else "needs_revision"
         summary = str((run.structured or {}).get("summary") or run.raw_text[:200])
@@ -3148,10 +3214,12 @@ class BridgeService:
             "changeset": changeset,
             "delivery": run.structured,
             "prose_output": run.raw_text if norm_mode == "prose" else None,
-            "apply_hint": f"第 {next_round} 轮隔离施工已完成。用户确认后可调用 peer_apply(action='apply', task_slug='{slug}') 安全合入。",
+            "apply_hint": (f"第 {next_round} 轮隔离施工已完成。用户确认后可调用 peer_apply(action='apply', task_slug='{slug}') 安全合入。"
+                           if gate_report["passed"] else "硬门禁未通过，请先核对失败原因。"),
         }
         return self._attach_pulse(payload, ws, linked)
 
+    @_sandbox_operation
     def peer_apply(
         self,
         workspace: str | Path | None = None,
@@ -3161,6 +3229,7 @@ class BridgeService:
         force: bool = False,
         cleanup: bool = True,
         verify_timeout_sec: int = 120,
+        _resources=None,
     ) -> dict[str, Any]:
         """管理隔离施工单收口：list（查看在途/可撤回工单）、apply（沙箱预追平+合体测试+0600备份合入）、discard（丢弃）、undo（无损撤回）、gc（清理过期备份与缓存）。"""
         ws = self._resolve_workspace(workspace)
@@ -3187,7 +3256,8 @@ class BridgeService:
                     "target_runtime": h["target_runtime"],
                     "gate_passed": ver.get("passed"),
                     "changed_files": snap.get("changed_files") or [],
-                    "can_undo": bool(h["status"] == "applied" and h.get("undo_bundle_path")),
+                    "can_undo": bool(h["status"] == "applied" and h.get("undo_bundle_path")
+                                     and (Path(h["undo_bundle_path"]) / "manifest.json").is_file()),
                     "created_iso": h["created_iso"],
                     "summary_evidence": fence_untrusted_history(h.get("summary") or ""),
                 })
@@ -3219,7 +3289,7 @@ class BridgeService:
         sb_str = str(head.get("worktree_path") or "")
         if not sb_str or not Path(sb_str).is_dir():
             raise ValueError(f"工单 {slug!r} 的隔离沙箱目录已不存在或已被清理：{sb_str}")
-        sb_root = Path(sb_str).resolve()
+        sb_root = self._lock_sandbox(_resources, head, ws, linked)
 
         if norm_act == "discard":
             remove_isolated_sandbox(ws, sb_root)
@@ -3245,8 +3315,14 @@ class BridgeService:
         # action == "apply"
         spec = head.get("spec") or {}
         verify_cmds = list(spec.get("verify_cmds") or [])
-        meta = load_sandbox_metadata(sb_root)
-        if meta is not None:
+        if head["kind"] != "try_worktree":
+            meta = load_sandbox_metadata(sb_root)
+            if head["status"] != "ready" or (head.get("verify_report") or {}).get("passed") is not True:
+                raise ValueError("硬门禁未通过，请返工后再合入")
+            if not meta or not head.get("worktree_digest"):
+                raise ValueError("工单缺少沙箱元数据或验收指纹，拒绝降级合入")
+            if Path(meta["primary_root"]).resolve() != (find_git_root(ws) or ws).resolve():
+                raise ValueError("合入目标与当前工作区不符")
             apply_res = pre_rebase_and_apply_sandbox(
                 sb_root,
                 backups_dir=self.paths.backups_dir,
@@ -3256,6 +3332,7 @@ class BridgeService:
                 home=self.paths.home,
                 force=force,
                 verify_timeout_sec=verify_timeout_sec,
+                expected_digest=head["worktree_digest"],
             )
             undo_bundle = str(apply_res.get("undo_bundle_path") or "")
         else:
@@ -3263,7 +3340,11 @@ class BridgeService:
             repo_root = find_git_root(ws)
             if repo_root is None:
                 raise ValueError(f"旧版隔离记录缺少沙箱元数据且当前目录非 Git 仓库：{ws}")
+            if find_git_root(Path(head["workspace"])) != repo_root:
+                raise ValueError("拒绝将试改写入不同的关联仓库")
             snap = head.get("snapshot") or {}
+            if compute_worktree_changeset(sb_root, base_sha=str(snap.get("base_sha") or "HEAD"))["digest"] != head.get("worktree_digest"):
+                raise ValueError("隔离试改内容已变化，请重新核对")
             apply_res = apply_worktree_changeset(
                 repo_root,
                 sb_root,
@@ -3286,7 +3367,7 @@ class BridgeService:
             )
             if cleanup:
                 remove_isolated_sandbox(ws, sb_root)
-                cleaned = True
+                cleaned = not sb_root.exists()
             self._run_storage_gc(ws, linked)
 
         return self._attach_pulse(
@@ -3304,6 +3385,7 @@ class BridgeService:
     # ------------------------------------------------------------------
     # 15. peer_elevate：留在 Codex 窗口原地召唤 Antigravity 视觉实拍 UI/UX 救场 + 前后端双脑同沙箱联调
     # ------------------------------------------------------------------
+    @_sandbox_operation
     def peer_elevate(
         self,
         workspace: str | Path | None = None,
@@ -3325,6 +3407,7 @@ class BridgeService:
         depth: str = "standard",
         timeout_sec: int = 240,
         _progress_cb=None,
+        _resources=None,
     ) -> dict[str, Any]:
         """主创体验接管与视觉重塑：无头 Chrome 实拍真图体检 -> 唤醒 Antigravity 按 UI/UX 标准重塑 -> 按需同沙箱唤醒 Codex 补后端字段 -> 视觉+测试双门禁。"""
         ws = self._resolve_workspace(workspace)
@@ -3332,7 +3415,7 @@ class BridgeService:
             raise ValueError("peer_elevate 必须提供用户当前任务与不满意点描述 complaint")
         norm_depth = normalize_depth(depth)
         slug = normalize_task_slug(task_slug, fallback_text=f"elevate-{complaint}")
-        max_auto = max(0, min(3, int(auto_fix_rounds)))
+        max_auto = max(0, min(2, int(auto_fix_rounds)))
         linked = self._linked_for(ws)
 
         target = self._resolve_target(
@@ -3405,13 +3488,13 @@ class BridgeService:
                 ),
             )
 
-        cleanup_stale_worktrees(self.paths.worktrees_dir, max_age_hours=12.0)
         self._run_storage_gc(ws, linked)
 
-        sb_name = f"{primary_root.name}-{slug}-{int(time.time())}-{os.getpid()}"
+        sb_name = f"{primary_root.name}-{slug}-{time.time_ns()}-{os.getpid()}"
         sb_dest = self.paths.worktrees_dir / sb_name
         sb_meta = create_isolated_sandbox(ws, sb_dest, include_dirty=include_dirty, home=self.paths.home)
         sb_root = Path(sb_meta["sandbox_root"]).resolve()
+        _resources.callback(remove_isolated_sandbox, ws, sb_root)
         exec_cwd = Path(sb_meta["exec_cwd"]).resolve()
         shots_dir = Path(sb_meta["tmp_dir"]).resolve() / "shots"
 
@@ -3431,9 +3514,10 @@ class BridgeService:
                     home=self.paths.home,
                 )
                 visual_active = bool(before_visual.get("captured"))
-            except ValueError:
+                if not visual_active:
+                    raise RuntimeError(before_visual.get("reason") or "改前视觉采集未完成")
+            except NoPreviewEntry:
                 if entry.strip():
-                    remove_isolated_sandbox(ws, sb_root)
                     raise
                 visual_active = False
 
@@ -3523,15 +3607,19 @@ class BridgeService:
         # 3. 有界前后端双脑同沙箱联调（仅当 Antigravity 明确提出 backend_coop_requests 且 auto_coop=True 时触发 1 轮 Codex）
         coop_reqs = [str(x).strip() for x in (latest_structured.get("backend_coop_requests") or []) if str(x).strip()][:3]
         coop_report: dict[str, Any] | None = None
-        if auto_coop and coop_reqs:
+        if auto_coop and coop_reqs and not str(latest_structured.get("pushback") or "").strip():
             coop_rt = "codex" if ("codex" in self.drivers and _probe_driver(self.drivers["codex"]).available) else ""
             if coop_rt and coop_rt != target:
                 if _progress_cb is not None:
                     _progress_cb("backend_coop", f"唤醒 {coop_rt} 在同一隔离沙箱配合补齐 {len(coop_reqs)} 项后端接口诉求")
+                # 仅将后端协作实际新增的路径加入许可范围，不给前端整仓写权限。
+                if load_sandbox_metadata(sb_root) != sb_meta:
+                    raise ValueError("协作前隔离区元数据已变化")
+                pre_coop = compute_sandbox_changeset(sb_root, sb_meta) if clean_front else {}
                 coop_prompt = (
                     f"你正在与 {self._label(target)} 在同一隔离沙箱（{exec_cwd}）进行前后端原位联调。\n"
                     f"{self._label(target)} 已完成前端交互重构，现请求后端配合补齐以下轻量接口/字段诉求：\n"
-                    + "\n".join(f"- {r}" for r in coop_reqs)
+                    + fence_untrusted_history("\n".join(f"- {r[:1000]}" for r in coop_reqs))
                     + "\n\n【要求】仅精准补齐对应的后端字段/接口及必要单测，严禁回滚或破坏刚刚重构好的前端视图、样式与文案。"
                     + (f"\n确保测试通过：{' && '.join(clean_cmds)}" if clean_cmds else "")
                 )
@@ -3544,7 +3632,13 @@ class BridgeService:
                     persist_thread=False,
                     timeout_sec=min(180, timeout_sec),
                 )
+                if clean_front:
+                    post_coop = compute_sandbox_changeset(sb_root, sb_meta)
+                    pre_files = set(pre_coop["modified_or_added"] + pre_coop["deleted"])
+                    post_files = set(post_coop["modified_or_added"] + post_coop["deleted"])
+                    clean_front.extend(sorted(post_files - pre_files))
                 coop_report = {
+                    "pushback": str((coop_run.structured or {}).get("pushback") or "").strip()[:500],
                     "executed_by": coop_rt,
                     "requests": coop_reqs,
                     "summary": str((coop_run.structured or {}).get("summary") or "")[:240],
@@ -3560,15 +3654,15 @@ class BridgeService:
         last_verify: dict[str, Any] = {}
 
         while True:
+            if load_sandbox_metadata(sb_root) != sb_meta:
+                raise ValueError("执行期间隔离区元数据已变化")
             last_cs = compute_sandbox_changeset(sb_root, sb_meta)
-            # 若执行了前后端联调，允许后端文件合法变更，仍严格校验 forbidden_files
-            scope_touch = clean_front if (clean_front and coop_report is None) else ()
             last_scope = check_file_scope_and_locks(
                 sb_root,
                 last_cs,
                 primary_root=primary_root,
                 workspace=ws,
-                touch_files=scope_touch,
+                touch_files=clean_front,
                 forbidden_files=clean_forbid,
             )
             last_verify = run_isolated_verify_cmds(
@@ -3591,7 +3685,15 @@ class BridgeService:
                 )
 
             has_edits = bool(last_cs["modified_or_added"] or last_cs["deleted"])
-            vis_ok = bool(after_visual.get("passed", True)) if visual_active else True
+            if visual_active and not after_visual.get("captured"):
+                raise RuntimeError(after_visual.get("reason") or "改后视觉采集未完成")
+            if (coop_report or {}).get("pushback") or str(latest_structured.get("pushback") or "").strip():
+                circuit_breaker = "architectural_pushback"
+                break
+            if last_verify.get("failure_kind") == "env_blocked":
+                circuit_breaker = "env_blocked"
+                break
+            vis_ok = bool(after_visual.get("passed")) if visual_active else True
             gate_ok = has_edits and last_scope["passed"] and last_verify["passed"] and vis_ok
             if gate_ok:
                 break
@@ -3634,7 +3736,7 @@ class BridgeService:
             bounce_prompt = (
                 f"【Threadline 视觉与运行硬门禁自动打回 · 第 {bounces_used} 轮修补】\n"
                 "你刚才重构后的版本在真实无头 Chrome 渲染或回归测试中检出以下问题（已附上改后最新截图供对照），请在原隔离目录直接修复：\n\n"
-                + "\n".join(fix_points)
+                + fence_untrusted_history("\n".join(fix_points))
             )
             fix_run = self.drivers[target].invoke(
                 workspace=exec_cwd,
@@ -3655,12 +3757,13 @@ class BridgeService:
                 latest_structured = dict(fix_run.structured)
 
         total_ms = int((time.monotonic() - started_ts) * 1000)
-        vis_passed = bool(after_visual.get("passed", True)) if visual_active else True
+        vis_passed = bool(after_visual.get("passed")) if visual_active else True
         all_passed = bool(
             (last_cs.get("modified_or_added") or last_cs.get("deleted"))
             and last_scope.get("passed")
             and last_verify.get("passed")
             and vis_passed
+            and not circuit_breaker
         )
         status_str = "ready" if all_passed else "needs_revision"
         elev_summary = str(latest_structured.get("elevation_summary") or latest_structured.get("summary") or "体验重塑已完成")[:240]
@@ -3669,7 +3772,8 @@ class BridgeService:
             "task_slug": slug,
             "goal": safe_complaint,
             "entry": entry,
-            "touch_files": clean_front if (clean_front and coop_report is None) else [],
+            "touch_files": clean_front,
+            "visual_check": visual_active,
             "forbidden_files": clean_forbid,
             "verify_cmds": clean_cmds,
             "output_mode": "code",
@@ -3713,6 +3817,7 @@ class BridgeService:
             auto_fix_used=bounces_used,
         )
 
+        _resources.pop_all()
         # 紧凑轻量返回报文（不向宿主塞大段 DOM/日志，保护上下文窗口）
         payload = {
             "exchange_id": ex["id"],
@@ -3734,7 +3839,7 @@ class BridgeService:
             } if visual_active else None,
             "changed_files": sorted([*last_cs["modified_or_added"], *last_cs["deleted"]]),
             "diff_excerpt": last_cs["diff_excerpt"][:4500],
-            "apply_hint": (
+            "apply_hint": "硬门禁未通过，请先核对失败原因。" if not all_passed else (
                 f"主目录零修改。用户确认后调用 peer_apply(action='apply', task_slug='{slug}') 仅合入干净源码并当场彻底清除隔离沙箱与全部临时截图；"
                 f"如需微调细节可调用 peer_iterate(task_slug='{slug}', feedback='...')。"
             ),
