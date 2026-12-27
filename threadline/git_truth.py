@@ -21,8 +21,10 @@ import shutil
 import stat
 import subprocess
 import time
+import tempfile
 from typing import Any, Iterable
 
+from .file_transaction import RecoveryRequired, checked_path, commit_files, file_hash, storage_lock
 from .config import fast_git_root, is_forbidden_path, redact_secrets
 
 
@@ -348,7 +350,7 @@ def build_focus_slices(
         if not rel:
             continue
         fp = (base_for_dirty / rel).resolve()
-        if fp in seen or not fp.is_file() or is_forbidden_path(fp, home=home):
+        if base_for_dirty not in fp.parents or fp in seen or not fp.is_file() or is_forbidden_path(fp, home=home):
             continue
         if not _is_likely_text_file(fp):
             continue
@@ -520,6 +522,14 @@ def _snapshot_main_dirty_digest(repo_root: Path) -> str:
     h.update(st.stdout)
     h.update(b"\x00---DIFF---\x00")
     h.update(diff.stdout)
+    if st.returncode or diff.returncode:
+        raise RuntimeError("无法核对主工作区状态")
+    # porcelain 只给出未跟踪文件名，同一路径手改也必须改变摘要。
+    for entry in st.stdout.split(b"\0"):
+        if entry.startswith(b"? "):
+            path = repo_root / os.fsdecode(entry[2:])
+            if not path.is_symlink() and path.is_file() and not is_forbidden_path(path):
+                h.update((file_hash(path) or "").encode())
     return h.hexdigest()[:24]
 
 
@@ -541,66 +551,72 @@ def create_isolated_worktree(
     if dest_path.exists():
         raise ValueError(f"目标隔离 worktree 已存在：{dest_path}")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    base_sha = git_head_sha(repo_root)
-    res = _git(repo_root, "worktree", "add", "--detach", str(dest_path), ref, timeout=30)
+    res = _git(repo_root, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(dest_path), ref, timeout=30)
     if res.returncode != 0:
         detail = res.stderr.decode("utf-8", errors="replace").strip()[:240]
         raise RuntimeError(f"创建隔离 worktree 失败：{detail}")
 
-    if include_dirty:
-        dirty_applied = False
-        # 1. 镜像已跟踪文件的未提交差异（含暂存与工作区改动）
-        diff_res = _git(repo_root, "diff", "--binary", "HEAD")
-        if diff_res.returncode == 0 and diff_res.stdout:
-            apply_res = _git(dest_path, "apply", "--allow-empty", "--whitespace=nowarn", input_bytes=diff_res.stdout)
-            if apply_res.returncode == 0:
+    try:
+        base_sha = git_head_sha(dest_path)
+        if include_dirty:
+            dirty_applied = False
+            # 1. 镜像已跟踪文件的未提交差异（含暂存与工作区改动）
+            diff_res = _git(repo_root, "diff", "--binary", "HEAD")
+            diff_res.check_returncode()
+            if diff_res.stdout:
+                apply_res = _git(dest_path, "apply", "--allow-empty", "--whitespace=nowarn", input_bytes=diff_res.stdout)
+                apply_res.check_returncode()
                 dirty_applied = True
-        # 2. 镜像未跟踪的非忽略普通源码文件（排除符号链接、禁区与超大文件）
-        untracked_res = _git(repo_root, "ls-files", "--others", "--exclude-standard", "-z")
-        if untracked_res.returncode == 0:
-            for raw in untracked_res.stdout.split(b"\0"):
-                if not raw:
-                    continue
-                rel = os.fsdecode(raw)
-                rel_p = Path(rel)
-                if (
-                    rel_p.is_absolute()
-                    or ".." in rel_p.parts
-                    or rel.endswith(".pyc")
-                    or any(
-                        part in ("__pycache__", "node_modules", "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache")
-                        or part.startswith(".venv")
-                        for part in rel_p.parts
-                    )
-                ):
-                    continue
-                src = repo_root / rel_p
-                try:
-                    if src.is_symlink() or is_forbidden_path(src, home=home):
+            # 2. 镜像未跟踪的非忽略普通源码文件（排除符号链接、禁区与超大文件）
+            untracked_res = _git(repo_root, "ls-files", "--others", "--exclude-standard", "-z")
+            untracked_res.check_returncode()
+            if untracked_res.stdout:
+                for raw in untracked_res.stdout.split(b"\0"):
+                    if not raw:
                         continue
-                    st = src.lstat()
-                    if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+                    rel = os.fsdecode(raw)
+                    rel_p = Path(rel)
+                    if (
+                        rel_p.is_absolute()
+                        or ".." in rel_p.parts
+                        or rel.endswith(".pyc")
+                        or any(
+                            part in ("__pycache__", "node_modules", "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache")
+                            or part.startswith(".venv")
+                            for part in rel_p.parts
+                        )
+                    ):
                         continue
-                    dst_f = dest_path / rel_p
-                    dst_f.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst_f)
-                    dirty_applied = True
-                except OSError:
-                    continue
+                    src = repo_root / rel_p
+                    try:
+                        if src.is_symlink() or is_forbidden_path(src, home=home):
+                            continue
+                        st = src.lstat()
+                        if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+                            continue
+                        dst_f = checked_path(dest_path, rel)
+                        dst_f.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, dst_f)
+                        dirty_applied = True
+                    except FileNotFoundError as exc:
+                        raise ValueError("镜像期间未跟踪文件发生变化") from exc
 
-        # 3. 在隔离 detach worktree 中提交脏基线，使后续 changeset 精确分离“对端新增改动”
-        if dirty_applied:
-            _git(dest_path, "add", "-A")
-            c_res = _git(
-                dest_path,
-                "-c", "user.name=Threadline Snapshot",
-                "-c", "user.email=threadline@local",
-                "-c", "commit.gpgsign=false",
-                "commit", "-q", "-m", "threadline: dirty baseline snapshot",
-            )
-            if c_res.returncode == 0:
+            # 3. 在隔离 detach worktree 中提交脏基线，使后续 changeset 精确分离“对端新增改动”
+            if dirty_applied:
+                _git(dest_path, "add", "-A", check=True)
+                c_res = _git(
+                    dest_path,
+                    "-c", "user.name=Threadline Snapshot",
+                    "-c", "user.email=threadline@local",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                    "commit", "-q", "-m", "threadline: dirty baseline snapshot",
+                )
+                c_res.check_returncode()
                 base_sha = git_head_sha(dest_path)
 
+    except BaseException:
+        remove_isolated_worktree(repo_root, dest_path)
+        raise
     return dest_path, base_sha
 
 
@@ -610,7 +626,6 @@ def remove_isolated_worktree(repo: Path, dest: Path) -> None:
         return
     try:
         _git(repo_root, "worktree", "remove", "--force", str(dest.resolve()), timeout=20)
-        _git(repo_root, "worktree", "prune", timeout=15)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -675,7 +690,7 @@ def compute_worktree_changeset(
             if rel:
                 changed.append(rel)
 
-    untracked = _git(root, "ls-files", "--others", "-z").stdout.split(b"\0")
+    untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", check=True).stdout.split(b"\0")
     for raw in untracked:
         if not raw:
             continue
@@ -763,39 +778,43 @@ def apply_worktree_changeset(
             "请核对后改传 force=true 强制合入，或手动 cherry-pick。"
         )
 
-    # 3. 在主仓库外生成 0600 回退补丁备份
-    backups_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(backups_dir, 0o700)
-    backup_file = backups_dir / f"pre-apply-{exchange_id}-{int(time.time())}.patch"
-    main_diff = _git(repo_root, "diff", "--binary", "HEAD").stdout
-    fd = os.open(str(backup_file), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, main_diff)
-    finally:
-        os.close(fd)
-    os.chmod(backup_file, 0o600)
-
-    # 4. 校验 tracked patch 可无冲突应用，再落盘修改/新增/删除文件
-    applied_files: list[str] = []
-    deleted_files: list[str] = []
-    for rel in cs["modified_or_added"]:
-        src = (wt_root / rel).resolve(strict=True)
-        src.relative_to(wt_root)
-        dst = (repo_root / rel)
-        if dst.is_symlink():
-            raise RuntimeError(f"主工作区目标路径为符号链接，拒绝覆盖：{rel}")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        resolved_dst = dst.parent.resolve(strict=True) / dst.name
-        resolved_dst.relative_to(repo_root)
-        shutil.copy2(src, resolved_dst)
-        applied_files.append(rel)
-
-    for rel in cs["deleted"]:
-        dst = repo_root / rel
-        if dst.exists() and not dst.is_symlink() and dst.is_file():
-            dst.resolve(strict=True).relative_to(repo_root)
-            dst.unlink()
-            deleted_files.append(rel)
+    # 兼容 v4 的补丁格式，复用逐文件原子替换及失败补偿。
+    with storage_lock(backups_dir):
+        if _snapshot_main_dirty_digest(repo_root) != curr_main_digest:
+            raise ValueError("合入期间主工作区已变化")
+        applied_files = cs["modified_or_added"]
+        deleted_files = cs["deleted"]
+        expected = {}
+        files = {}
+        for rel in applied_files + deleted_files:
+            dst = checked_path(repo_root, rel)
+            expected[rel] = file_hash(dst)
+            original = _git(wt_root, "show", f"{base_sha}:{rel}")
+            base_hash = hashlib.sha256(original.stdout).hexdigest() if not original.returncode else None
+            if base_hash != expected[rel] and not force:
+                raise ValueError(f"试改基线与工作区不符：{rel}")
+            # v4 的 HEAD 补丁不包含未跟踪原件。即使强制合入也不能丢掉这类文件。
+            if expected[rel] and _git(repo_root, "cat-file", "-e", f"HEAD:{rel}").returncode:
+                raise ValueError(f"原件不在 v4 补丁可恢复范围内，请改用带逐文件备份的派单：{rel}")
+            if rel in applied_files:
+                src = checked_path(wt_root, rel)
+                files[rel] = (src, (dst if dst.exists() else src).stat().st_mode, cs["file_hashes"][rel])
+            else:
+                files[rel] = (None, 0, None)
+        main_diff = _git(repo_root, "diff", "--binary", "HEAD", check=True).stdout
+        scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=backups_dir))
+        try:
+            with tempfile.NamedTemporaryFile(prefix=f"pre-apply-{exchange_id}-", suffix=".patch",
+                                             dir=backups_dir, delete=False) as stream:
+                backup_file = Path(stream.name)
+                stream.write(main_diff)
+            commit_files(repo_root, files, scratch, expected)
+        except RecoveryRequired:
+            raise
+        except BaseException:
+            shutil.rmtree(scratch)
+            raise
+        shutil.rmtree(scratch)
 
     return {
         "applied": True,

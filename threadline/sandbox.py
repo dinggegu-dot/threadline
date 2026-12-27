@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import difflib
+from functools import wraps
+import selectors
 import fnmatch
 import hashlib
 import json
@@ -18,7 +20,10 @@ import tempfile
 import time
 from typing import Any, Iterable
 
-from .config import atomic_write_private_json, is_forbidden_path, redact_secrets
+from .file_transaction import (RecoveryRequired, checked_path, commit_files, file_hash,
+                               remove_empty_dirs, storage_lock)
+from .config import (FORBIDDEN_HOME_SUBPATHS, atomic_write_private_json, is_forbidden_path,
+                     owner_home, redact_secrets)
 from .git_truth import _git, create_isolated_worktree, find_git_root, remove_isolated_worktree
 
 
@@ -54,7 +59,10 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = file_hash(path)
+    if digest is None:
+        raise FileNotFoundError(path)
+    return digest
 
 
 def _discover_hydratable_deps(primary_root: Path, workspace: Path) -> list[tuple[str, Path]]:
@@ -87,7 +95,7 @@ def _discover_hydratable_deps(primary_root: Path, workspace: Path) -> list[tuple
                 resolved = entry.resolve(strict=True)
             except OSError:
                 continue
-            if resolved.is_dir():
+            if resolved.is_dir() and not entry.is_symlink() and not is_forbidden_path(resolved):
                 seen_names.add(name)
                 found.append((name, resolved))
     return found
@@ -104,7 +112,16 @@ def _capture_flat_tree_hashes(
     ignored = set(ignore_rels or ())
     out: dict[str, str] = {}
     root_res = root.resolve()
-    for dirpath, dirnames, filenames in os.walk(root_res):
+    # 不跟随目录软链，禁区只需每次扫描解析一次，避免对每个文件重复解析全部主目录规则。
+    base = (home or owner_home()).resolve()
+    forbidden = {(base / rel).resolve() for rel in FORBIDDEN_HOME_SUBPATHS}
+    if root_res in forbidden or forbidden.intersection(root_res.parents):
+        raise ValueError("禁止扫描敏感目录")
+
+    def fail(error):
+        raise error
+
+    for dirpath, dirnames, filenames in os.walk(root_res, onerror=fail):
         cur = Path(dirpath)
         rel_dir = "" if cur == root_res else str(cur.relative_to(root_res))
         pruned: list[str] = []
@@ -112,7 +129,7 @@ def _capture_flat_tree_hashes(
             if d in _STAGING_SKIP_NAMES or d.startswith(".venv") or d in SANDBOX_INTERNAL_NAMES:
                 continue
             d_rel = f"{rel_dir}/{d}" if rel_dir else d
-            if d_rel in ignored:
+            if d_rel in ignored or (cur / d) in forbidden or (cur / d).is_symlink():
                 continue
             pruned.append(d)
         dirnames[:] = pruned
@@ -125,13 +142,13 @@ def _capture_flat_tree_hashes(
                 continue
             fp = cur / fname
             try:
-                if fp.is_symlink() or is_forbidden_path(fp, home=home):
+                if fp.is_symlink() or fp in forbidden:
                     continue
                 st = fp.lstat()
                 if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
                     continue
                 out[f_rel] = _sha256_file(fp)
-            except OSError:
+            except FileNotFoundError:
                 continue
     return out
 
@@ -151,17 +168,60 @@ def _copy_entry_cow(src: Path, dst: Path) -> None:
     shutil.copy2(src, dst)
 
 
+def _seal_path(root: Path) -> Path:
+    return root.with_name("." + root.name + ".seal")
+
+
 def load_sandbox_metadata(sandbox_path: Path) -> dict[str, Any] | None:
-    meta_file = sandbox_path / SANDBOX_META_FILENAME
-    try:
-        if meta_file.is_file():
-            data = json.loads(meta_file.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        pass
-    return None
+    # 执行端可写整个沙箱，不能仅凭沙箱里的 JSON 决定合入目标、挂载和临时路径。
+    root = sandbox_path.resolve(strict=True)
+    meta_file = root / SANDBOX_META_FILENAME
+    seal = _seal_path(root)
+    if not seal.exists() and not meta_file.exists():
+        return None
+    if (seal.is_symlink() or meta_file.is_symlink() or not seal.is_file()
+            or not meta_file.is_file() or meta_file.stat().st_size > 64 * 1024 * 1024):
+        raise ValueError("缺少可信沙箱元数据，请丢弃并重新派单")
+    raw = meta_file.read_bytes()
+    if _sha256_bytes(raw) != seal.read_text(encoding="ascii"):
+        raise ValueError("沙箱元数据已被修改")
+    data = json.loads(raw)
+    if str(root) != data["sandbox_root"]:
+        raise ValueError("隔离沙箱与元数据路径不符")
+    for name in SANDBOX_INTERNAL_NAMES:
+        checked_path(root, name)
+    for link in data["hydrated_links"]:
+        lp = root / link["rel_path"]
+        if not lp.is_symlink() or str(lp.resolve()) != link["target_dir"]:
+            raise ValueError("沙箱只读挂载已被改动")
+    if data["rel_sub"]:
+        checked_path(root, data["rel_sub"])
+    return data
 
 
+def _cleanup_failed_creation(create):
+    @wraps(create)
+    def guarded(workspace, dest, **kwargs):
+        primary = find_git_root(workspace) or workspace.resolve()
+        if (dest.is_symlink() or dest.exists() or _seal_path(dest).exists()
+                or dest.resolve() == primary or primary in dest.resolve().parents):
+            raise ValueError(f"需要未占用的仓外隔离目录：{dest}")
+        # 用独占创建的仓外标记保留目录名，防止并发创建失败时误清另一单。
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        seal = _seal_path(dest)
+        with os.fdopen(os.open(seal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            try:
+                meta = create(workspace, dest, **kwargs)
+                stream.write(_sha256_file(dest / SANDBOX_META_FILENAME))
+                stream.flush()
+                return meta
+            except BaseException:
+                remove_isolated_sandbox(workspace, dest)
+                raise
+    return guarded
+
+
+@_cleanup_failed_creation
 def create_isolated_sandbox(
     workspace: Path,
     dest: Path,
@@ -183,6 +243,7 @@ def create_isolated_sandbox(
 
     git_root = find_git_root(ws_resolved)
     base_sha = ""
+    initial_hashes = _capture_flat_tree_hashes(git_root or ws_resolved, home=home)
     if git_root is not None:
         kind = "git_worktree"
         primary_root = git_root.resolve()
@@ -204,25 +265,33 @@ def create_isolated_sandbox(
         baseline_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(baseline_dir, 0o700)
         # 逐文件克隆至隔离区与 .threadline-baseline（供精确 Unified Diff 与三方合并使用）
-        initial_hashes = _capture_flat_tree_hashes(primary_root, home=home)
         for rel_p in initial_hashes:
             src_f = primary_root / rel_p
             _copy_entry_cow(src_f, dest_path / rel_p)
             _copy_entry_cow(src_f, baseline_dir / rel_p)
         sandbox_root = dest_path
 
+    for name in SANDBOX_INTERNAL_NAMES:
+        reserved = checked_path(sandbox_root, name)
+        if kind == "git_worktree" and reserved.exists():
+            raise ValueError(f"项目文件与沙箱保留路径冲突：{name}")
+
     # 若指定了 stack_source_sandbox（在另一张在途隔离单之上堆叠施工），将前序隔离单的变更叠加进来
     if stack_source_sandbox is not None and stack_source_sandbox.is_dir():
         prev_meta = load_sandbox_metadata(stack_source_sandbox)
         if prev_meta is not None:
             prev_cs = compute_sandbox_changeset(stack_source_sandbox, prev_meta)
+            prior = prev_meta["main_baseline_hashes"]
+            for rel in prev_cs["modified_or_added"] + prev_cs["deleted"]:
+                if prior.get(rel) != initial_hashes.get(rel):
+                    raise ValueError(f"前序隔离单涉及的主目录文件已变化，拒绝堆叠：{rel}")
             for rel in prev_cs["modified_or_added"]:
                 src_f = (stack_source_sandbox / rel).resolve(strict=True)
-                dst_f = sandbox_root / rel
+                dst_f = checked_path(sandbox_root, rel)
                 dst_f.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_f, dst_f)
             for rel in prev_cs["deleted"]:
-                dst_f = sandbox_root / rel
+                dst_f = checked_path(sandbox_root, rel)
                 if dst_f.is_file() and not dst_f.is_symlink():
                     dst_f.unlink()
 
@@ -265,8 +334,9 @@ def create_isolated_sandbox(
         except OSError:
             pass
 
-    hydrated_rels = {item["rel_path"] for item in hydrated_links}
-    main_baseline_hashes = _capture_flat_tree_hashes(primary_root, ignore_rels=hydrated_rels, home=home)
+    main_baseline_hashes = initial_hashes
+    if rel_sub:
+        checked_path(sandbox_root, rel_sub)
     exec_cwd = (sandbox_root / rel_sub) if rel_sub and (sandbox_root / rel_sub).is_dir() else sandbox_root
 
     meta: dict[str, Any] = {
@@ -290,25 +360,19 @@ def create_isolated_sandbox(
 
 def remove_isolated_sandbox(primary_or_ws: Path, sandbox_root: Path) -> None:
     """安全清理 Git Worktree 或非 Git APFS 隔离沙箱（绝不追踪删除水合软链指向的主目录真实依赖）。"""
-    if not sandbox_root.exists() and not sandbox_root.is_symlink():
-        return
-    meta = load_sandbox_metadata(sandbox_root)
-    # 先解除顶层水合软链本身，双重确保不会误入主环境目录
-    if meta:
-        for item in meta.get("hydrated_links") or []:
-            rel = item.get("rel_path") or ""
-            if rel:
-                lp = sandbox_root / rel
-                if lp.is_symlink():
-                    try:
-                        lp.unlink()
-                    except OSError:
-                        pass
+    if sandbox_root.is_symlink():
+        raise ValueError("拒绝通过软链删除隔离目录")
     git_root = find_git_root(primary_or_ws)
+    primary = (git_root or primary_or_ws).resolve()
+    sandbox_root = sandbox_root.resolve()
+    if primary == sandbox_root or sandbox_root in primary.parents or primary in sandbox_root.parents:
+        raise ValueError("拒绝清理与主工作区重叠的目录")
+    # rmtree 不跟随目录内软链。禁止读取待删沙箱提供的 unlink 路径。
     if git_root is not None and (sandbox_root / ".git").exists():
         remove_isolated_worktree(git_root, sandbox_root)
     if sandbox_root.exists():
-        shutil.rmtree(sandbox_root, ignore_errors=True)
+        shutil.rmtree(sandbox_root)
+    _seal_path(sandbox_root).unlink(missing_ok=True)
 
 
 def _is_internal_or_hydrated(rel_path: str, hydrated_rels: set[str]) -> bool:
@@ -361,21 +425,19 @@ def compute_sandbox_changeset(
             if not raw:
                 continue
             rel = raw.decode("utf-8", errors="strict")
-            if rel and not rel.startswith(".git") and not _is_internal_or_hydrated(rel, hydrated_rels):
+            if rel and ".git" not in Path(rel).parts and not _is_internal_or_hydrated(rel, hydrated_rels):
                 candidates.append(rel)
     else:
         baseline_hashes: dict[str, str] = dict(loaded_meta.get("main_baseline_hashes") or {})
         curr_hashes = _capture_flat_tree_hashes(root, ignore_rels=hydrated_rels)
-        # 同时检查是否存在未被 _capture_flat_tree_hashes 收录的恶意新建符号链接
-        for entry in root.rglob("*"):
-            try:
+        # 检查新增软链，跳过临时目录、依赖与基线。
+        for current, dirs, names in os.walk(root):
+            for name in dirs + names:
+                entry = Path(current) / name
                 rel = str(entry.relative_to(root))
-            except ValueError:
-                continue
-            if _is_internal_or_hydrated(rel, hydrated_rels):
-                continue
-            if entry.is_symlink():
-                raise RuntimeError(f"工作区变更包含未授权的符号链接：{rel}")
+                if entry.is_symlink() and rel not in hydrated_rels:
+                    raise RuntimeError(f"工作区变更包含未授权的符号链接：{rel}")
+            dirs[:] = [d for d in dirs if d not in _STAGING_SKIP_NAMES and not d.startswith(".venv")]
         for rel, sha in curr_hashes.items():
             if rel not in baseline_hashes or baseline_hashes[rel] != sha:
                 candidates.append(rel)
@@ -433,6 +495,8 @@ def compute_sandbox_changeset(
         if p_res.returncode == 0 and p_res.stdout:
             diff_chunks.append(p_res.stdout.decode("utf-8", errors="replace"))
         for rel in added:
+            if sum(map(len, diff_chunks)) >= max_diff_chars:
+                break
             fp = root / rel
             try:
                 if fp.stat().st_size <= 64 * 1024:
@@ -445,11 +509,15 @@ def compute_sandbox_changeset(
             except OSError:
                 continue
     else:
-        base_dir = root / ".threadline-baseline"
         for rel in unique:
-            old_f = base_dir / rel
+            old_f = checked_path(root, ".threadline-baseline/" + rel)
             new_f = root / rel
             try:
+                if any(f.is_file() and f.stat().st_size > 512 * 1024 for f in (old_f, new_f)):
+                    diff_chunks.append(f"{rel}: 大文件，省略预览")
+                    continue
+                if sum(map(len, diff_chunks)) >= max_diff_chars:
+                    break
                 old_lines = old_f.read_text(encoding="utf-8", errors="replace").splitlines() if old_f.is_file() else []
                 new_lines = new_f.read_text(encoding="utf-8", errors="replace").splitlines() if new_f.is_file() else []
                 ud = "\n".join(
@@ -495,6 +563,9 @@ def _normalize_scope_pattern(raw: str, primary_root: Path, workspace: Path) -> s
     if not cleaned:
         return ""
     p = Path(cleaned).expanduser()
+    if ".." in p.parts:
+        raise ValueError("文件范围不能包含上级路径")
+    cleaned = cleaned.removeprefix("./")
     if p.is_absolute():
         try:
             return str(p.resolve().relative_to(primary_root.resolve()))
@@ -503,12 +574,12 @@ def _normalize_scope_pattern(raw: str, primary_root: Path, workspace: Path) -> s
     if workspace.resolve() != primary_root.resolve():
         try:
             sub = str(workspace.resolve().relative_to(primary_root.resolve()))
-            cand = f"{sub}/{cleaned.lstrip('./')}"
+            cand = f"{sub}/{cleaned}"
             if (primary_root / cand).exists() or not (primary_root / cleaned).exists():
                 return cand
         except ValueError:
             pass
-    return cleaned.lstrip("./")
+    return cleaned
 
 
 def _path_matches_pattern(rel_path: str, pat: str) -> bool:
@@ -558,7 +629,7 @@ def check_file_scope_and_locks(
             if fp.is_file():
                 search_targets.append(fp)
         for pat in allowed_pats:
-            fp = sandbox_root / pat
+            fp = checked_path(sandbox_root, pat) if pat != "." else sandbox_root
             if fp.is_file() and fp not in search_targets:
                 search_targets.append(fp)
             elif fp.is_dir():
@@ -606,8 +677,6 @@ def _build_verify_seatbelt_policy(
         "(deny file-write*)",
         '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper"))',
     ]
-    for s_sub in (".ssh", ".aws", ".gnupg", ".netrc", ".npmrc", ".git-credentials", ".codex", ".claude", ".dsh", "Library/Keychains"):
-        rules.append(f"(deny file-read* file-write* (subpath {lit(home / s_sub)}))")
     # 严禁测试命令反向修改主工作区或污染水合虚拟环境源目录
     rules.append(f"(deny file-write* (subpath {lit(primary_root)}))")
     for ht in hydrated_targets:
@@ -615,11 +684,44 @@ def _build_verify_seatbelt_policy(
         rules.append(f"(deny file-write* (subpath {lit(ht)}))")
     rules.append(f"(allow file-read* file-write* (subpath {lit(sandbox_root)}))")
     rules.append(f"(allow file-read* file-write* (subpath {lit(staging_dir)}))")
+    for s_sub in (*FORBIDDEN_HOME_SUBPATHS, ".codex", ".claude", ".dsh"):
+        rules.append(f"(deny file-read* file-write* (subpath {lit(home / s_sub)}))")
     # 默认封锁外网，仅放行本机回环以兼容本地 socket 单测
     rules.append("(deny network*)")
     rules.append('(allow network* (local ip "localhost:*") (remote ip "localhost:*"))')
     rules.append('(allow network* (remote unix-socket))')
     return "\n".join(rules)
+
+
+def _run_bounded(argv, cwd, env, timeout):
+    """持续排空输出管道，仅保留尾部。即使 shell 已退出也回收同组子进程。"""
+    from .visual_probe import _kill_process_group
+
+    deadline = time.monotonic() + timeout
+    tail = bytearray()
+    with selectors.DefaultSelector() as selector, subprocess.Popen(
+        argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, start_new_session=True,
+    ) as proc:
+        try:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                if not selector.select(min(left, 0.1)):
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                tail.extend(chunk)
+                del tail[:-16384]
+            rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            return rc, tail.decode("utf-8", errors="replace")
+        finally:
+            _kill_process_group(proc)
 
 
 def run_isolated_verify_cmds(
@@ -636,7 +738,11 @@ def run_isolated_verify_cmds(
     if not cmd_list:
         return {"passed": True, "ran_count": 0, "results": [], "failure_kind": "", "error_signature": ""}
 
-    loaded_meta = meta or load_sandbox_metadata(sandbox_root) or {}
+    loaded_meta = load_sandbox_metadata(sandbox_root) or {}
+    if meta and loaded_meta != meta:
+        raise ValueError("验收沙箱与创建记录不符")
+    for name in SANDBOX_INTERNAL_NAMES:
+        checked_path(sandbox_root, name)
     exec_cwd = Path(str(loaded_meta.get("exec_cwd") or sandbox_root)).resolve()
     primary_root = Path(str(loaded_meta.get("primary_root") or sandbox_root)).resolve()
     tmp_dir = Path(str(loaded_meta.get("tmp_dir") or (sandbox_root / ".threadline-tmp"))).resolve()
@@ -670,6 +776,8 @@ def run_isolated_verify_cmds(
     with tempfile.TemporaryDirectory(prefix="tl-verify-", dir="/private/tmp" if Path("/private/tmp").is_dir() else None) as st_str:
         staging = Path(st_str).resolve()
         can_sb = use_seatbelt and sys.platform == "darwin" and _SANDBOX_EXEC.is_file()
+        if use_seatbelt and not can_sb:
+            raise RuntimeError("缺少 Seatbelt，拒绝无隔离执行验收命令")
         policy_file = staging / "verify.sb"
         if can_sb:
             policy_file.write_text(
@@ -687,6 +795,7 @@ def run_isolated_verify_cmds(
             "PATH": merged_path,
             "HOME": str(home),
             "TMPDIR": str(tmp_dir),
+            "THREADLINE_DEPTH": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONPYCACHEPREFIX": str(pycache_dir),
             "LANG": "en_US.UTF-8",
@@ -697,18 +806,8 @@ def run_isolated_verify_cmds(
             argv = ([str(_SANDBOX_EXEC), "-f", str(policy_file)] if can_sb else []) + ["/bin/sh", "-c", cmd_str]
             timed_out = False
             try:
-                proc = subprocess.run(
-                    argv,
-                    cwd=str(exec_cwd),
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=max(10, timeout_sec),
-                    check=False,
-                )
-                rc = proc.returncode
-                out_txt = proc.stdout.decode("utf-8", errors="replace")
-                err_txt = proc.stderr.decode("utf-8", errors="replace")
+                rc, out_txt = _run_bounded(argv, str(exec_cwd), env, max(0.1, timeout_sec))
+                err_txt = ""
             except subprocess.TimeoutExpired as exc:
                 timed_out = True
                 rc = 124
@@ -728,7 +827,7 @@ def run_isolated_verify_cmds(
             if not ok:
                 all_passed = False
                 low = combined_tail.lower()
-                if any(kw in low for kw in _ENV_BLOCK_KEYWORDS):
+                if timed_out or any(kw in low for kw in _ENV_BLOCK_KEYWORDS):
                     failure_kind = failure_kind or "env_blocked"
                 else:
                     failure_kind = failure_kind or "code_failure"
@@ -756,7 +855,9 @@ def _read_sandbox_base_bytes(sandbox_root: Path, meta: dict[str, Any], rel_path:
         base_sha = str(meta.get("base_sha") or "HEAD")
         res = _git(sandbox_root, "show", f"{base_sha}:{rel_path}")
         return res.stdout if res.returncode == 0 else None
-    base_f = sandbox_root / ".threadline-baseline" / rel_path
+    base_f = checked_path(sandbox_root, ".threadline-baseline/" + rel_path)
+    if file_hash(base_f) != meta["main_baseline_hashes"].get(rel_path):
+        raise ValueError("三方合并基线文件已被更改")
     return base_f.read_bytes() if base_f.is_file() else None
 
 
@@ -793,6 +894,7 @@ def pre_rebase_and_apply_sandbox(
     home: Path,
     force: bool = False,
     verify_timeout_sec: int = 120,
+    expected_digest: str = "",
 ) -> dict[str, Any]:
     """先在隔离沙箱内追平主目录期间的新增改动并重跑合体测试，全绿后再生成 0600 逐文件备份并原子写入主目录。"""
     sb_root = sandbox_root.resolve(strict=True)
@@ -808,12 +910,20 @@ def pre_rebase_and_apply_sandbox(
     }
 
     cs = compute_sandbox_changeset(sb_root, meta)
+    if expected_digest and cs["digest"] != expected_digest:
+        raise ValueError("沙箱内容与已验收的变更不符")
     sb_touched = set([*cs["modified_or_added"], *cs["deleted"]])
     if not sb_touched:
         return {"applied": False, "reason": "隔离沙箱内无任何有效文件变更", "changeset": cs}
 
     # 1. 检测主目录自该工单启动以来有哪些文件发生了变化
     orig_main_hashes: dict[str, str] = dict(meta.get("main_baseline_hashes") or {})
+    if meta["kind"] == "git_worktree" and not force:
+        # 未镜像的 WIP、被忽略或超出镜像上限的原件，不能被当成新文件覆盖。
+        for rel in sb_touched:
+            base = _read_sandbox_base_bytes(sb_root, meta, rel)
+            if (_sha256_bytes(base) if base is not None else None) != orig_main_hashes.get(rel):
+                raise ValueError(f"隔离基线未包含派单时的主目录原件，拒绝覆盖：{rel}")
     curr_main_hashes = _capture_flat_tree_hashes(primary_root, ignore_rels=hydrated_rels, home=home)
 
     main_drifted_files: list[str] = []
@@ -833,21 +943,32 @@ def pre_rebase_and_apply_sandbox(
         conflicts: list[str] = []
         staged_merges: dict[str, bytes | None] = {}
 
+        if len(main_drifted_files) > 300:
+            raise ValueError("主目录变化超过 300 个文件，请重新派单")
+        merge_budget = 64 * 1024 * 1024
         for rel in main_drifted_files:
-            main_fp = primary_root / rel
+            main_fp = checked_path(primary_root, rel)
             main_exists = main_fp.is_file() and not main_fp.is_symlink()
+            if main_exists:
+                merge_budget -= main_fp.stat().st_size
+                if merge_budget < 0:
+                    raise ValueError("预追平内容超过 64 MiB，请重新派单")
             if rel not in sb_touched:
                 staged_merges[rel] = main_fp.read_bytes() if main_exists else None
                 continue
             # 同一文件在主目录与沙箱均被改动 -> 尝试三方合并
-            sb_fp = sb_root / rel
+            sb_fp = checked_path(sb_root, rel)
             sb_exists = sb_fp.is_file() and not sb_fp.is_symlink()
             if not main_exists and not sb_exists:
                 continue
             if not main_exists or not sb_exists:
                 conflicts.append(rel)
                 continue
-            base_b = _read_sandbox_base_bytes(sb_root, meta, rel) or b""
+            base_b = _read_sandbox_base_bytes(sb_root, meta, rel)
+            if base_b is None or _sha256_bytes(base_b) != orig_main_hashes.get(rel):
+                if file_hash(sb_fp) != file_hash(main_fp):
+                    conflicts.append(rel)
+                continue
             ok_merge, merged_b = _three_way_merge_bytes(base_b, sb_fp.read_bytes(), main_fp.read_bytes())
             if not ok_merge:
                 conflicts.append(rel)
@@ -865,19 +986,29 @@ def pre_rebase_and_apply_sandbox(
                 ),
             }
 
-        # 备份沙箱合并前文件以便合体测试万一失败时可感知，并将主目录新基线写入沙箱做合体测试
+        # 在沙箱内逐文件追平。验证失败保留现场，必须重新返工验收。
         for rel, content_or_none in staged_merges.items():
-            target_in_sb = sb_root / rel
+            target_in_sb = checked_path(sb_root, rel)
             if content_or_none is None:
                 if target_in_sb.is_file() and not target_in_sb.is_symlink():
                     target_in_sb.unlink()
             else:
                 target_in_sb.parent.mkdir(parents=True, exist_ok=True)
-                target_in_sb.write_bytes(content_or_none)
+                # 不直接覆盖潜在硬链接的 inode。
+                with tempfile.NamedTemporaryFile(dir=target_in_sb.parent, delete=False) as stage:
+                    try:
+                        stage.write(content_or_none)
+                        stage.flush()
+                        if target_in_sb.exists():
+                            os.fchmod(stage.fileno(), target_in_sb.stat().st_mode & 0o777)
+                        os.replace(stage.name, target_in_sb)
+                    finally:
+                        Path(stage.name).unlink(missing_ok=True)
         pre_rebased = True
 
         cmd_list = [str(c).strip() for c in verify_cmds if isinstance(c, str) and str(c).strip()]
         if cmd_list:
+            before_verify = compute_sandbox_changeset(sb_root, meta)["digest"]
             combined_verify_report = run_isolated_verify_cmds(
                 sb_root,
                 cmd_list,
@@ -885,6 +1016,8 @@ def pre_rebase_and_apply_sandbox(
                 home=home,
                 timeout_sec=verify_timeout_sec,
             )
+            if load_sandbox_metadata(sb_root) != meta or compute_sandbox_changeset(sb_root, meta)["digest"] != before_verify:
+                raise ValueError("合体验证修改了待合入的沙箱文件，请重新验收")
             if not combined_verify_report["passed"]:
                 return {
                     "applied": False,
@@ -897,89 +1030,67 @@ def pre_rebase_and_apply_sandbox(
                     ),
                 }
 
-    # 3. 准备合入目标文件集（仅落盘本工单实际触碰的文件，绝不反向回写主目录自身新增的无关文件）
-    final_apply_files: list[str] = []
-    final_delete_files: list[str] = []
-    for rel in sorted(sb_touched):
-        rel_p = Path(rel)
-        if rel_p.is_absolute() or ".." in rel_p.parts:
-            raise RuntimeError(f"拒绝越界路径合入：{rel}")
-        sb_fp = sb_root / rel_p
-        if sb_fp.is_symlink():
-            raise RuntimeError(f"拒绝符号链接合入：{rel}")
-        if sb_fp.is_file():
-            final_apply_files.append(rel)
-        elif not sb_fp.exists():
-            final_delete_files.append(rel)
+    # 3. 验证结束后才占用目录锁。仅回写工单原本触碰的文件。
+    if any(Path(label).name != label for label in (task_slug, exchange_id)):
+        raise ValueError("非法备份标识")
+    with storage_lock(backups_dir):
+        if load_sandbox_metadata(sb_root) != meta:
+            raise ValueError("沙箱元数据已变化")
+        if _capture_flat_tree_hashes(primary_root, ignore_rels=hydrated_rels, home=home) != curr_main_hashes:
+            raise ValueError("验证期间主工作区再次变化，请重试")
+        files = {}
+        expected = {}
+        created_dirs = set()
+        for rel in sorted(sb_touched):
+            src = checked_path(sb_root, rel)
+            dst = checked_path(primary_root, rel)
+            if is_forbidden_path(dst, home=home):
+                raise ValueError(f"敏感路径禁止写入：{rel}")
+            incoming = file_hash(src)
+            want = cs["file_hashes"].get(rel)
+            if pre_rebased and rel in staged_merges:
+                merged = staged_merges[rel]
+                want = None if merged is None else _sha256_bytes(merged)
+            if incoming != want:
+                raise ValueError(f"待合入文件已变化：{rel}")
+            expected[rel] = curr_main_hashes.get(rel)
+            if incoming is not None:
+                files[rel] = (src, (dst if dst.exists() else src).stat().st_mode, incoming)
+                for parent in dst.parents:
+                    if parent == primary_root:
+                        break
+                    if not parent.exists():
+                        created_dirs.add(str(parent.relative_to(primary_root)))
+            elif expected[rel] is not None:
+                files[rel] = (None, 0, None)
 
-    # 4. 在仓外构建 0600 逐文件精确原件备份包（支持 Git / 非 Git 任意时刻一键无损 undo）
-    backups_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(backups_dir, 0o700)
-    bundle_dir = backups_dir / f"undo-{task_slug}-{exchange_id}-{int(time.time() * 1000)}"
-    files_store = bundle_dir / "files"
-    files_store.mkdir(parents=True, exist_ok=True)
-    os.chmod(bundle_dir, 0o700)
-    os.chmod(files_store, 0o700)
+        applied_files = [rel for rel, item in files.items() if item[0] is not None]
+        deleted_files = [rel for rel, item in files.items() if item[0] is None]
+        bundle_dir = Path(tempfile.mkdtemp(prefix=f"undo-{task_slug}-{exchange_id}-", dir=backups_dir))
+        files_store = bundle_dir / "files"
 
-    existed_before: dict[str, dict[str, Any]] = {}
-    added_by_apply: list[str] = []
+        def write_manifest(saved):
+            atomic_write_private_json(bundle_dir / "manifest.json", {
+                "task_slug": task_slug,
+                "exchange_id": exchange_id,
+                "primary_root": str(primary_root),
+                "created_at": time.time(),
+                "existed_before": {r: {"sha256": h, "mode": m} for r, (_, m, h) in saved.items() if h},
+                "added_by_apply": [r for r in applied_files if expected[r] is None],
+                "post_apply_hashes": {r: files[r][2] for r in applied_files},
+                "deleted_files": deleted_files,
+                "created_dirs": sorted(created_dirs, key=lambda x: len(Path(x).parts)),
+            })
 
-    for rel in (*final_apply_files, *final_delete_files):
-        dst = primary_root / rel
-        if dst.is_symlink():
-            raise RuntimeError(f"主工作区目标路径为符号链接，拒绝覆盖：{rel}")
-        if dst.exists():
-            if not dst.is_file():
-                raise RuntimeError(f"主工作区目标路径不是普通文件，拒绝覆盖：{rel}")
-            dst.resolve(strict=True).relative_to(primary_root)
-            raw_orig = dst.read_bytes()
-            orig_mode = stat.S_IMODE(dst.stat().st_mode)
-            bak_f = files_store / rel
-            bak_f.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(bak_f), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-            try:
-                os.write(fd, raw_orig)
-            finally:
-                os.close(fd)
-            os.chmod(bak_f, 0o600)
-            existed_before[rel] = {"sha256": _sha256_bytes(raw_orig), "mode": orig_mode}
-        elif rel in final_apply_files:
-            added_by_apply.append(rel)
-
-    # 5. 原子应用修改与删除至主工作区，并记录合入后指纹供 undo 安全校验
-    post_apply_hashes: dict[str, str] = {}
-    applied_files: list[str] = []
-    deleted_files: list[str] = []
-
-    for rel in final_apply_files:
-        src = (sb_root / rel).resolve(strict=True)
-        src.relative_to(sb_root)
-        dst = primary_root / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        resolved_dst = dst.parent.resolve(strict=True) / dst.name
-        resolved_dst.relative_to(primary_root)
-        shutil.copy2(src, resolved_dst)
-        post_apply_hashes[rel] = _sha256_file(resolved_dst)
-        applied_files.append(rel)
-
-    for rel in final_delete_files:
-        dst = primary_root / rel
-        if dst.exists() and not dst.is_symlink() and dst.is_file():
-            dst.resolve(strict=True).relative_to(primary_root)
-            dst.unlink()
-            deleted_files.append(rel)
-
-    undo_manifest = {
-        "task_slug": task_slug,
-        "exchange_id": exchange_id,
-        "primary_root": str(primary_root),
-        "created_at": time.time(),
-        "existed_before": existed_before,
-        "added_by_apply": added_by_apply,
-        "post_apply_hashes": post_apply_hashes,
-        "deleted_files": deleted_files,
-    }
-    atomic_write_private_json(bundle_dir / "manifest.json", undo_manifest)
+        try:
+            files_store.mkdir(mode=0o700)
+            commit_files(primary_root, files, files_store, expected, write_manifest)
+        except RecoveryRequired:
+            (bundle_dir / ".recovery-required").touch(mode=0o600)
+            raise
+        except BaseException:
+            shutil.rmtree(bundle_dir)
+            raise
 
     return {
         "applied": True,
@@ -1001,9 +1112,17 @@ def undo_applied_bundle(
     consume_bundle: bool = True,
 ) -> dict[str, Any]:
     """根据 0600 逐文件原件备份包无损撤回已合入工单（默认校验合入后文件未被二次手改覆写）。"""
-    bundle = Path(undo_bundle_path).expanduser().resolve(strict=True)
+    raw = Path(undo_bundle_path).expanduser()
+    if raw.is_symlink() or not raw.name.startswith("undo-"):
+        raise ValueError("非法撤回目录")
+    bundle = raw.resolve(strict=True)
+    with storage_lock(bundle.parent):
+        return _undo_locked(workspace, bundle, force, consume_bundle)
+
+
+def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: bool) -> dict[str, Any]:
     manifest_file = bundle / "manifest.json"
-    if not manifest_file.is_file():
+    if manifest_file.is_symlink() or not manifest_file.is_file():
         raise ValueError(f"未找到有效的撤回备份清单：{manifest_file}")
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     primary_root = Path(str(manifest["primary_root"])).resolve(strict=True)
@@ -1011,62 +1130,43 @@ def undo_applied_bundle(
     ws_resolved = workspace.expanduser().resolve()
     ws_git = find_git_root(ws_resolved)
     ws_root = ws_git.resolve() if ws_git is not None else ws_resolved
-    if ws_root != primary_root and primary_root not in ws_resolved.parents:
+    if ws_root != primary_root:
         raise ValueError(f"拒绝跨项目执行撤回：备份归属 {primary_root}，当前工作区 {ws_resolved}")
 
     post_hashes: dict[str, str] = dict(manifest.get("post_apply_hashes") or {})
-    if not force:
-        drifted_after_apply: list[str] = []
-        for rel, expected_sha in post_hashes.items():
-            fp = primary_root / rel
-            if not fp.is_file() or fp.is_symlink() or _sha256_file(fp) != expected_sha:
-                drifted_after_apply.append(rel)
-        for rel in manifest.get("deleted_files") or []:
-            if (primary_root / rel).exists():
-                drifted_after_apply.append(rel)
-        if drifted_after_apply:
-            raise ValueError(
-                f"合入后以下文件又被再次修改，已拒绝覆盖撤回（传 force=true 可强制回滚）：{', '.join(sorted(set(drifted_after_apply)))}"
-            )
-
-    restored_files: list[str] = []
-    removed_added_files: list[str] = []
-
-    files_store = bundle / "files"
-    for rel, meta_info in (manifest.get("existed_before") or {}).items():
-        bak_f = (files_store / rel).resolve(strict=True)
-        bak_f.relative_to(files_store.resolve())
-        dst = primary_root / rel
-        if dst.is_symlink():
-            raise RuntimeError(f"主工作区目标路径为符号链接，拒绝写回：{rel}")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        resolved_dst = dst.parent.resolve(strict=True) / dst.name
-        resolved_dst.relative_to(primary_root)
-        shutil.copy2(bak_f, resolved_dst)
-        orig_mode = int(meta_info.get("mode") or 0o644)
-        try:
-            os.chmod(resolved_dst, orig_mode)
-        except OSError:
-            pass
+    files = {}
+    expected = {}
+    restored_files = []
+    removed_added_files = []
+    for rel, info in manifest["existed_before"].items():
+        backup = checked_path(bundle, "files/" + rel)
+        if not backup.is_file() or file_hash(backup) != info["sha256"]:
+            raise ValueError(f"备份损坏，拒绝撤回：{rel}")
+        files[rel] = (backup, int(info["mode"]), info["sha256"])
         restored_files.append(rel)
+    for rel in manifest["added_by_apply"]:
+        files[rel] = (None, 0, None)
+        removed_added_files.append(rel)
+    if set(files) != set(post_hashes).union(manifest["deleted_files"]):
+        raise ValueError("备份清单不完整")
+    for rel in files:
+        current = file_hash(checked_path(primary_root, rel))
+        if not force and current != post_hashes.get(rel):
+            raise ValueError(f"合入后文件已修改，拒绝覆盖撤回：{rel}")
+        expected[rel] = current
 
-    for rel in manifest.get("added_by_apply") or []:
-        dst = primary_root / rel
-        if dst.exists() and not dst.is_symlink() and dst.is_file():
-            dst.resolve(strict=True).relative_to(primary_root)
-            dst.unlink()
-            removed_added_files.append(rel)
-            # 顺手清理因该新增文件创建的空子目录
-            cur_parent = dst.parent
-            while cur_parent != primary_root and cur_parent.is_dir():
-                try:
-                    cur_parent.rmdir()
-                    cur_parent = cur_parent.parent
-                except OSError:
-                    break
-
+    scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=bundle.parent))
+    try:
+        commit_files(primary_root, files, scratch, expected)
+    except RecoveryRequired:
+        raise
+    except BaseException:
+        shutil.rmtree(scratch)
+        raise
+    shutil.rmtree(scratch)
+    remove_empty_dirs(primary_root, manifest.get("created_dirs", []))
     if consume_bundle:
-        shutil.rmtree(bundle, ignore_errors=True)
+        shutil.rmtree(bundle)
 
     return {
         "undone": True,
@@ -1101,42 +1201,46 @@ def prune_threadline_storage(
         sb_cutoff = now - max_sandbox_age_hours * 3600.0
         for entry in list(worktrees_dir.iterdir()):
             try:
-                resolved_e = str(entry.resolve())
-                if resolved_e in active_set and entry.stat().st_mtime > (now - 48 * 3600.0):
+                if entry.is_symlink() or not entry.is_dir():
                     continue
-                if entry.stat().st_mtime > sb_cutoff and resolved_e in active_set:
+                resolved_e = str(entry.resolve())
+                if resolved_e in active_set:
                     continue
                 if entry.stat().st_mtime <= sb_cutoff:
                     meta = load_sandbox_metadata(entry)
-                    p_root = Path(str(meta["primary_root"])) if (meta and meta.get("primary_root")) else entry
+                    if not meta:
+                        continue
+                    p_root = Path(meta["primary_root"])
                     remove_isolated_sandbox(p_root, entry)
                     if not entry.exists():
                         removed_sandboxes += 1
-            except OSError:
+            except (OSError, ValueError):
                 continue
 
     # 2. 环形淘汰 backups_dir：每个项目最多保留最近 max_undo_per_project 个且不超过 max_undo_age_hours 的备份包
-    if backups_dir.is_dir():
+    with storage_lock(backups_dir):
         bak_cutoff = now - max_undo_age_hours * 3600.0
         bundles_by_proj: dict[str, list[tuple[float, Path]]] = {}
         patch_files: list[tuple[float, Path]] = []
         for item in list(backups_dir.iterdir()):
             try:
+                if item.is_symlink() or (item / ".recovery-required").exists():
+                    continue
                 if item.is_dir() and item.name.startswith("undo-"):
                     mf = item / "manifest.json"
                     if not mf.is_file():
-                        shutil.rmtree(item, ignore_errors=True)
+                        shutil.rmtree(item)
                         removed_backups += 1
                         continue
                     data = json.loads(mf.read_text(encoding="utf-8", errors="replace"))
                     ts = float(data.get("created_at") or item.stat().st_mtime)
                     proj = str(data.get("primary_root") or "__unknown__")
                     if ts < bak_cutoff:
-                        shutil.rmtree(item, ignore_errors=True)
+                        shutil.rmtree(item)
                         removed_backups += 1
                     else:
                         bundles_by_proj.setdefault(proj, []).append((ts, item))
-                elif item.is_file():
+                elif item.is_file() and item.match("pre-apply-*.patch"):
                     ts = item.stat().st_mtime
                     if ts < bak_cutoff:
                         item.unlink()
@@ -1149,8 +1253,11 @@ def prune_threadline_storage(
         for _proj, items in bundles_by_proj.items():
             items.sort(key=lambda x: x[0], reverse=True)
             for _ts, extra_dir in items[max_undo_per_project:]:
-                shutil.rmtree(extra_dir, ignore_errors=True)
-                removed_backups += 1
+                try:
+                    shutil.rmtree(extra_dir)
+                    removed_backups += 1
+                except OSError:
+                    continue
 
         patch_files.sort(key=lambda x: x[0], reverse=True)
         for _ts, extra_patch in patch_files[max_undo_per_project:]:

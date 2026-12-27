@@ -107,7 +107,8 @@ def atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=".tl-tmp-", dir=str(path.parent))
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, data)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(data)
         os.close(fd)
         fd = -1
         os.replace(tmp_name, path)

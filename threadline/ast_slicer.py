@@ -356,7 +356,7 @@ def build_smart_context_slices(
     symbols_by_file: dict[Path, list[str]] = {}
     explicit_syms_for_grep: list[str] = []
 
-    def _register(raw_entry: str | Path) -> None:
+    def _register(raw_entry: str | Path, *, explicit=False) -> None:
         raw_str = str(raw_entry).strip()
         if not raw_str:
             return
@@ -370,6 +370,8 @@ def build_smart_context_slices(
         try:
             rp = cand.resolve()
         except OSError:
+            return
+        if not explicit and base_root not in rp.parents:
             return
         if is_forbidden_path(rp, home=home):
             return
@@ -386,7 +388,7 @@ def build_smart_context_slices(
     for item in touch_files:
         _register(item)
     for item in focus_files:
-        _register(item)
+        _register(item, explicit=True)
     for df in (dirty_files or [])[:12]:
         rel = str(df.get("path") or "")
         if rel:
