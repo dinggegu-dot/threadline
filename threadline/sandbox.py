@@ -11,6 +11,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -832,6 +833,11 @@ def run_isolated_verify_cmds(
                 else:
                     failure_kind = failure_kind or "code_failure"
                 last_lines = [ln.strip() for ln in combined_tail.splitlines() if ln.strip()][-4:]
+                # unittest 的耗时会随调度波动。仅对指纹忽略耗时，保留原始日志和断言数值。
+                last_lines = [
+                    re.sub(r"^(Ran \d+ tests?) in \d+(?:\.\d+)?s$", r"\1", line)
+                    for line in last_lines
+                ]
                 sig_parts.append(f"{cmd_str}|rc={rc}|{'/'.join(last_lines)[:240]}")
                 break
 
