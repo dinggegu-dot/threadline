@@ -14,7 +14,8 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
-import shutil
+import os
+import tempfile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -46,9 +47,13 @@ SHARED_MD_BLOCK = """<!-- THREADLINE_INTEROP_START -->
 
 
 def _upsert_marked_block(text: str, start_marker: str, end_marker: str, new_block: str) -> str:
+    if text.count(start_marker) != text.count(end_marker) or text.count(start_marker) > 1:
+        raise ValueError("协同规则标记缺失或重复，保留原文件")
     pattern = re.compile(re.escape(start_marker) + r"[\s\S]*?" + re.escape(end_marker))
     if pattern.search(text):
-        return pattern.sub(new_block, text)
+        return pattern.sub(lambda _m: new_block, text)
+    if start_marker in text:
+        raise ValueError("协同规则标记顺序错误，保留原文件")
     stripped = text.rstrip()
     return (stripped + "\n\n" + new_block + "\n") if stripped else (new_block + "\n")
 
@@ -58,9 +63,9 @@ def _prune_old_backups(target: Path, *, max_keep: int = 1) -> int:
     parent = target.parent
     if not parent.is_dir():
         return 0
-    prefix = f"{target.name}.backup-threadline-"
+    pattern = re.compile(re.escape(target.name) + r"\.backup-threadline-\d{8}-\d{6}")
     backups = sorted(
-        (p for p in parent.iterdir() if p.is_file() and p.name.startswith(prefix)),
+        (p for p in parent.iterdir() if not p.is_symlink() and p.is_file() and pattern.fullmatch(p.name)),
         key=lambda p: p.name,
         reverse=True,
     )
@@ -74,17 +79,29 @@ def _prune_old_backups(target: Path, *, max_keep: int = 1) -> int:
     return removed
 
 
+def _replace_private(path: Path, data: bytes) -> None:
+    if path.is_symlink():
+        raise ValueError(f"拒绝覆盖配置软链：{path}")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".threadline-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(tmp_name, path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+
+
 def _write_idempotent_with_rolling_backup(target: Path, new_content: str, ts: str, *, max_backups: int = 1) -> bool:
     """幂等写盘：内容完全一致时零写盘、零新增备份；确有变更时滚动保留最新 max_backups 份备份。"""
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_file():
-        existing = target.read_text(encoding="utf-8", errors="replace")
-        if existing == new_content:
+        existing = target.read_bytes()
+        if existing.decode("utf-8") == new_content:
             _prune_old_backups(target, max_keep=max_backups)
             return False
         bak = target.with_name(f"{target.name}.backup-threadline-{ts}")
-        shutil.copy2(target, bak)
-    target.write_text(new_content, encoding="utf-8")
+        _replace_private(bak, existing)
+    _replace_private(target, new_content.encode("utf-8"))
     _prune_old_backups(target, max_keep=max_backups)
     return True
 
@@ -101,7 +118,7 @@ def _dsh_mcp_yaml_block(repo_str: str) -> str:
         '        command: "/usr/bin/python3"\n'
         '        args: ["-B", "-m", "threadline.mcp_server", "--runtime", "deepseek"]\n'
         "        env:\n"
-        f'          PYTHONPATH: "{repo_str}"\n'
+        f'          PYTHONPATH: {json.dumps(repo_str, ensure_ascii=False)}\n'
         '          PYTHONUTF8: "1"\n'
         "        toolCallTimeoutMs: 240000\n"
         "        failOnStartupError: false\n"
@@ -134,6 +151,10 @@ def install_all(*, home: Path | None = None, dry_run: bool = False) -> dict[str,
     if dry_run:
         return {"dry_run": True, "repo": repo_str, "targets": [(lbl, str(p), p.exists()) for lbl, p in targets]}
 
+    for _, target in targets:
+        if target.is_symlink() or resolved_home not in target.resolve().parents:
+            raise ValueError(f"拒绝修改软链或主目录外的配置：{target}")
+
     registered: list[str] = []
     changed_files: list[str] = []
 
@@ -149,8 +170,12 @@ def install_all(*, home: Path | None = None, dry_run: bool = False) -> dict[str,
         if _write_idempotent_with_rolling_backup(agy_mcp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", ts):
             changed_files.append(str(agy_mcp))
         old_agy_rule = resolved_home / ".gemini/config/rules/autoloop-dual-bridge.md"
-        if old_agy_rule.is_file():
+        if old_agy_rule.is_file() and not old_agy_rule.is_symlink():
+            # 旧版规则可能夹有手写内容，保留完整原件再停用。
+            backup = old_agy_rule.with_name(f"{old_agy_rule.name}.backup-threadline-{ts}")
+            _replace_private(backup, old_agy_rule.read_bytes())
             old_agy_rule.unlink()
+            _prune_old_backups(old_agy_rule)
         if _write_idempotent_with_rolling_backup(agy_rule, AGY_RULE_TEXT, ts):
             changed_files.append(str(agy_rule))
         registered.append("antigravity")
@@ -164,17 +189,14 @@ def install_all(*, home: Path | None = None, dry_run: bool = False) -> dict[str,
             "startup_timeout_sec = 20\n"
             "tool_timeout_sec = 240\n\n"
             "[mcp_servers.threadline.env]\n"
-            f'PYTHONPATH = "{repo_str}"\n'
+            f'PYTHONPATH = {json.dumps(repo_str, ensure_ascii=False)}\n'
             'PYTHONUTF8 = "1"\n'
         )
         raw_toml = codex_cfg.read_text(encoding="utf-8") if codex_cfg.is_file() else ""
+        # 仅替换本工具维护的精确表名。缩进表、数组表及相同前缀的其它服务均为边界。
         raw_toml = re.sub(
-            r"\n?\[mcp_servers\.autoloop_bridge\][\s\S]*?(?=\n\[(?!mcp_servers\.autoloop_bridge)|\Z)",
-            "",
-            raw_toml,
-        )
-        raw_toml = re.sub(
-            r"\n?\[mcp_servers\.threadline\][\s\S]*?(?=\n\[(?!mcp_servers\.threadline)|\Z)",
+            r"(?ms)^[ \t]*\[mcp_servers\.(?:autoloop_bridge|threadline)(?:\.env)?\]"
+            r"[ \t]*(?:#[^\n]*)?(?:\n|\Z).*?(?=^[ \t]*\[|\Z)",
             "",
             raw_toml,
         )
@@ -234,9 +256,9 @@ def install_all(*, home: Path | None = None, dry_run: bool = False) -> dict[str,
             r"\n*# AUTOLOOP_BRIDGE_MCP_START[\s\S]*?# AUTOLOOP_BRIDGE_MCP_END\n*",
             "\n",
             raw_patch,
-        ).strip()
+        )
         yaml_block = _dsh_mcp_yaml_block(repo_str)
-        updated_patch = (yaml_block + "\n") if (not raw_patch or raw_patch == "[]") else _upsert_marked_block(
+        updated_patch = (yaml_block + "\n") if raw_patch.strip() in ("", "[]") else _upsert_marked_block(
             raw_patch,
             "# THREADLINE_MCP_START",
             "# THREADLINE_MCP_END",

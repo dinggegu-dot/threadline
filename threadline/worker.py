@@ -18,10 +18,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Iterator
 
-from .config import BridgePaths, atomic_write_private_json
+from .config import BridgePaths, atomic_write_private_json, redact_secrets
 from .drivers import DriverInvocationError
 
 
@@ -31,7 +32,7 @@ _WRITE_JOB_KINDS = frozenset({"delegate", "iterate", "try_worktree", "elevate"})
 def _max_rw_slots() -> int:
     raw = os.environ.get("THREADLINE_MAX_CONCURRENT_RW", "2").strip()
     try:
-        return max(1, min(6, int(raw)))
+        return max(1, min(2, int(raw)))
     except ValueError:
         return 2
 
@@ -45,16 +46,16 @@ def append_run_event(log_path: Path, stage: str, detail: str = "", **extra: Any)
             "ts_iso": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
             "pid": os.getpid(),
             "stage": stage,
-            "detail": detail,
+            "detail": redact_secrets(detail)[0][:1600],
             **extra,
         }
         line = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        fd = os.open(str(log_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        fd = os.open(str(log_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
+            os.fchmod(fd, 0o600)
             os.write(fd, line)
         finally:
             os.close(fd)
-        os.chmod(log_path, 0o600)
     except OSError:
         pass
 
@@ -64,7 +65,11 @@ def read_recent_run_events(log_path: str | Path, *, limit: int = 12) -> list[dic
     if p is None or not p.is_file():
         return []
     try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+        if limit <= 0 or p.is_symlink():
+            return []
+        with p.open("rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+            lines = stream.read(65536).decode("utf-8", errors="replace").splitlines()[-limit:]
     except OSError:
         return []
     out: list[dict[str, Any]] = []
@@ -88,21 +93,18 @@ def _acquire_rw_slot(runs_dir: Path, on_waiting=None) -> Iterator[int]:
     while True:
         for slot_idx in range(max_slots):
             slot_file = runs_dir / f".rw-slot-{slot_idx}.lock"
-            fd = os.open(str(slot_file), os.O_CREAT | os.O_RDWR, 0o600)
+            fd = os.open(str(slot_file), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             try:
-                os.chmod(slot_file, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.fchmod(fd, 0o600)
                 try:
-                    yield slot_idx
-                finally:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    finally:
-                        os.close(fd)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                # 只有争锁可以重试，业务层 BlockingIOError 必须原样传出。
+                yield slot_idx
                 return
-            except BlockingIOError:
-                os.close(fd)
-                continue
+            finally:
+                os.close(fd)  # 最后一个描述符关闭即释放 flock
         if not notified_wait and on_waiting is not None:
             notified_wait = True
             on_waiting()
@@ -144,15 +146,21 @@ def spawn_detached_job(
     env["THREADLINE_STATE_DIR"] = str(paths.ledger_dir)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
-    proc = subprocess.Popen(
-        [sys.executable, "-B", "-m", "threadline.worker", "--spec", str(spec_path)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        cwd=str(repo_root),
-        env=env,
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-m", "threadline.worker", "--spec", str(spec_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=str(repo_root),
+            env=env,
+            start_new_session=True,
+        )
+    except Exception:
+        spec_path.unlink(missing_ok=True)
+        raise
+    # start_new_session 不改变父子关系，长驻 MCP 需要主动收尸。
+    threading.Thread(target=proc.wait, name="tl-worker-reaper", daemon=True).start()
     return int(proc.pid), log_path
 
 
@@ -160,11 +168,10 @@ def run_worker_from_spec(spec_path: Path) -> int:
     """独立后台 Worker 主入口：读取 spec -> 领并发槽位 -> 调 BridgeService -> 落账与投递脉冲。"""
     from .service import BridgeService
 
-    raw = json.loads(spec_path.read_text(encoding="utf-8"))
     try:
-        spec_path.unlink()
-    except OSError:
-        pass
+        raw = json.loads(spec_path.read_text(encoding="utf-8"))
+    finally:
+        spec_path.unlink(missing_ok=True)
 
     job_id = str(raw["job_id"])
     host_runtime = str(raw["host_runtime"])
@@ -237,7 +244,7 @@ def run_worker_from_spec(spec_path: Path) -> int:
         svc.ledger.update_job(
             job_id,
             status="failed",
-            error={"code": exc.code, "message": str(exc), "detail": exc.detail},
+            error={"code": exc.code, "message": redact_secrets(str(exc))[0][:1600], "detail": redact_secrets(str(exc.detail))[0][:1600]},
             duration_ms=dur,
             stage="failed",
         )
@@ -248,7 +255,7 @@ def run_worker_from_spec(spec_path: Path) -> int:
         svc.ledger.update_job(
             job_id,
             status="failed",
-            error={"code": type(exc).__name__, "message": str(exc)},
+            error={"code": type(exc).__name__, "message": redact_secrets(str(exc))[0][:1600]},
             duration_ms=dur,
             stage="failed",
         )

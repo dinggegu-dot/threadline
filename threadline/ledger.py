@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import subprocess
 import time
 from typing import Any, Callable, Iterable
 import uuid
@@ -257,8 +258,10 @@ class BridgeLedger:
             raise PermissionError(f"共享账本权限核验失败（期望 0600，实际 {oct(actual)}）：{self.db_path}")
         for suffix in ("-wal", "-shm", "-journal"):
             aux = Path(str(self.db_path) + suffix)
-            if aux.exists():
+            try:
                 os.chmod(aux, 0o600)
+            except FileNotFoundError:
+                pass  # 最后一个并发连接关闭时会删除这些文件
 
     def _connect(self) -> sqlite3.Connection:
         self._ensure_private_permissions()
@@ -464,6 +467,17 @@ class BridgeLedger:
             "auto_fix_used": int(auto_fix_used),
         }
 
+    def active_sandbox_paths(self) -> set[str]:
+        """存储回收与多项目共用 worktrees 目录使用相同范围。"""
+        conn = self._connect()
+        try:
+            return {str(r[0]) for r in conn.execute(
+                "SELECT DISTINCT worktree_path FROM exchanges WHERE worktree_path != '' "
+                "AND status NOT IN ('applied', 'discarded', 'undone')"
+            )}
+        finally:
+            conn.close()
+
     def update_exchange_status(self, exchange_id: str, status: str, *, undo_bundle_path: str = "", task_slug: str = "", project_key: str = "") -> bool:
         conn = self._connect()
         try:
@@ -477,8 +491,10 @@ class BridgeLedger:
             # 同步更新同一 task_slug 链路上的前序轮次状态，防止多轮迭代后前序节点残留在活跃列表
             if task_slug and project_key:
                 conn.execute(
-                    "UPDATE exchanges SET status = ? WHERE project_key = ? AND task_slug = ? AND status NOT IN ('applied', 'discarded', 'undone')",
-                    (status, project_key, task_slug),
+                    "UPDATE exchanges SET status = ? WHERE project_key = ? AND task_slug = ? "
+                    "AND worktree_path = (SELECT worktree_path FROM exchanges WHERE id = ?) "
+                    "AND status NOT IN ('applied', 'discarded', 'undone')",
+                    (status, project_key, task_slug, exchange_id),
                 )
             conn.commit()
             return cur.rowcount > 0
@@ -588,7 +604,7 @@ class BridgeLedger:
         include_closed: bool = False,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """按 task_slug（兼容无 slug 的旧 try_worktree）聚合返回每个隔离施工单的最新链头。"""
+        """按实际隔离路径聚合轮次，允许已结单的短名称被安全复用。"""
         raw_items = self.recent_for_workspace(
             workspace,
             linked_workspaces=linked_workspaces,
@@ -596,10 +612,10 @@ class BridgeLedger:
             kinds=("delegate", "iterate", "try_worktree", "elevate"),
         )
         heads: list[dict[str, Any]] = []
-        seen_keys: set[str] = set()
+        seen_keys = set()
         closed_statuses = {"applied", "discarded", "undone"}
         for item in raw_items:
-            key = item.get("task_slug") or item["id"]
+            key = (item["project_key"], item.get("worktree_path") or item["id"])
             if key in seen_keys:
                 continue
             seen_keys.add(key)
@@ -627,7 +643,8 @@ class BridgeLedger:
             limit=40,
         )
         if target_state == "applied":
-            candidates = [h for h in heads if h.get("status") == "applied" and h.get("undo_bundle_path")]
+            candidates = [h for h in heads if h.get("status") == "applied" and h.get("undo_bundle_path")
+                          and (Path(h["undo_bundle_path"]) / "manifest.json").is_file()]
         else:
             candidates = [h for h in heads if h.get("status") not in ("applied", "discarded", "undone")]
 
@@ -650,28 +667,24 @@ class BridgeLedger:
                 )
             return candidates[0]
 
-        if ident.startswith("ex-"):
+        if re.fullmatch(r"ex-[0-9a-f]{12}", ident):
             exact = self.get(ident)
-            if exact is None:
-                raise ValueError(f"未在共享账本中找到工单记录：{ident}")
-            if not self.workspace_in_group(exact["workspace"], workspace, linked_workspaces=linked_workspaces):
-                raise ValueError(f"拒绝跨项目访问工单：{ident} 不属于当前工作区或关联项目组")
-            slug = exact.get("task_slug") or ""
-            if slug:
-                for h in heads:
-                    if h.get("task_slug") == slug:
-                        return h
-            return exact
+            if exact is None or not self.workspace_in_group(exact["workspace"], workspace, linked_workspaces=linked_workspaces):
+                raise ValueError(f"未找到本项目组的工单：{ident}")
+            for head in candidates:
+                if head["id"] == exact["id"] or (
+                    exact["worktree_path"] and exact["worktree_path"] == head["worktree_path"]
+                    and exact["project_key"] == head["project_key"]
+                ):
+                    return head
+            raise ValueError(f"该工单不可执行当前操作：{ident}")
 
-        norm_slug = ident.lower()
-        for h in heads:
-            if (h.get("task_slug") or "").lower() == norm_slug:
-                if target_state == "applied" and h.get("status") != "applied":
-                    raise ValueError(f"工单 {ident!r} 当前状态为 {h.get('status')!r}，尚未合入，无法执行 undo")
-                if target_state == "active" and h.get("status") in ("applied", "discarded", "undone"):
-                    raise ValueError(f"工单 {ident!r} 已结单（status={h.get('status')!r}），无法继续返工或重复合入")
-                return h
-        raise ValueError(f"当前项目组未找到名为 {ident!r} 的隔离施工单")
+        matches = [h for h in candidates if (h.get("task_slug") or "").lower() == ident.lower()]
+        if len(matches) > 1:
+            raise ValueError(f"存在同名工单 {ident!r}，请传入明确的 exchange_id")
+        if matches:
+            return matches[0]
+        raise ValueError(f"当前项目组没有可执行此操作的工单：{ident!r}")
 
     def get(self, exchange_id: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -1395,33 +1408,63 @@ class BridgeLedger:
         vals.append(job_id)
         conn = self._connect()
         try:
-            conn.execute(f"UPDATE async_jobs SET {', '.join(sets)} WHERE id = ?", vals)
+            # 慢到达的父进程 spawn 通知不能覆盖 worker 已写入的进度或终态。
+            guard = "status = 'queued'" if stage == "spawned" else "status IN ('queued','running')"
+            conn.execute(f"UPDATE async_jobs SET {', '.join(sets)} WHERE id = ? AND {guard}", vals)
             conn.commit()
         finally:
             conn.close()
 
-    def _reconcile_job_row_if_dead(self, job_dict: dict[str, Any]) -> dict[str, Any]:
-        """若后台独立进程 worker_pid 已不存在且任务仍标为 running/queued，自动收敛为 failed 防僵尸单。"""
-        if job_dict["status"] not in ("queued", "running"):
-            return job_dict
-        pid = int(job_dict.get("worker_pid") or 0)
-        if pid <= 0 or pid == os.getpid():
-            return job_dict
-        alive = True
+    @staticmethod
+    def _worker_alive(pid: int, job_id: str, stage: str) -> bool:
+        if pid <= 0 or (pid == os.getpid() and stage == "in_process"):
+            return True
         try:
             os.kill(pid, 0)
+            if stage == "in_process":
+                return True
+            # worker 由 start_new_session 启动。另一个会话首进程也可能复用 PID，
+            # 仅核对本任务的命令行后缀，不读取环境或记录进程参数。
+            if os.getsid(pid) != pid:
+                return False
+            if pid == os.getpid():
+                return True
+            check = subprocess.run(
+                ["/bin/ps", "-ww", "-p", str(pid), "-o", "state=,command="],
+                capture_output=True, timeout=0.5, check=False,
+            )
+            cmd = check.stdout.strip()
+            if check.returncode != 0 or not cmd:
+                return True  # 平台不允许查看时，不能据此判定失效
+            return (not cmd.startswith(b"Z") and b"threadline.worker --spec " in cmd
+                    and cmd.endswith(os.fsencode(f"/{job_id}.spec.json")))
         except ProcessLookupError:
-            alive = False
-        except PermissionError:
-            alive = True
-        if not alive:
-            err = {"code": "worker_terminated", "message": f"后台独立工作进程（pid={pid}）已退出，任务未完成"}
-            self.update_job(job_dict["job_id"], status="failed", error=err, stage="terminated")
-            job_dict = dict(job_dict)
-            job_dict["status"] = "failed"
-            job_dict["error"] = err
-            job_dict["stage"] = "terminated"
-        return job_dict
+            return False
+        except (OSError, subprocess.SubprocessError):
+            return True
+
+    def _reconcile_job_row_if_dead(self, job_dict: dict[str, Any]) -> dict[str, Any]:
+        if job_dict["status"] not in ("queued", "running"):
+            return job_dict
+        pid = int(job_dict["worker_pid"])
+        job_id = job_dict["job_id"]
+        if self._worker_alive(pid, job_id, job_dict["stage"]):
+            return job_dict
+        err = {"code": "worker_terminated", "message": f"后台独立工作进程（pid={pid}）已退出，任务未完成"}
+        conn = self._connect()
+        try:
+            # 快照读取到进程消失之间，worker 可能已经正常提交成功。
+            cur = conn.execute(
+                "UPDATE async_jobs SET status='failed', stage='terminated', updated_at=?, error_json=? "
+                "WHERE id=? AND worker_pid=? AND status IN ('queued','running')",
+                (time.time(), json.dumps(err, ensure_ascii=False), job_id, pid),
+            )
+            conn.commit()
+            if not cur.rowcount:
+                return self.get_job(job_id) or job_dict
+        finally:
+            conn.close()
+        return dict(job_dict, status="failed", error=err, stage="terminated")
 
     def _job_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
         keys = set(r.keys())
@@ -1497,18 +1540,13 @@ class BridgeLedger:
         cnt = 0
         try:
             for r in conn.execute(
-                f"SELECT id, workspace, status, worker_pid FROM async_jobs WHERE project_key IN ({ph}) AND status IN ({sph})",
+                f"SELECT id, workspace, status, worker_pid, stage FROM async_jobs WHERE project_key IN ({ph}) AND status IN ({sph})",
                 (*pkeys, *statuses),
             ):
                 if is_auth(r["workspace"]):
                     pid = int(r["worker_pid"] or 0) if "worker_pid" in r.keys() else 0
-                    if pid > 0 and pid != os.getpid():
-                        try:
-                            os.kill(pid, 0)
-                        except ProcessLookupError:
-                            continue
-                        except PermissionError:
-                            pass
+                    if r["status"] in ("queued", "running") and not self._worker_alive(pid, r["id"], r["stage"]):
+                        continue
                     cnt += 1
         finally:
             conn.close()
@@ -1519,19 +1557,19 @@ class BridgeLedger:
         conn = self._connect()
         pruned_jobs = 0
         try:
-            rows = conn.execute(
-                "SELECT id FROM async_jobs WHERE status IN ('completed', 'failed') ORDER BY updated_at DESC"
-            ).fetchall()
-            excess_ids = [str(r["id"]) for r in rows[max_finished_jobs:]]
-            if excess_ids:
-                ph = ",".join("?" for _ in excess_ids)
-                cur = conn.execute(f"DELETE FROM async_jobs WHERE id IN ({ph})", excess_ids)
-                pruned_jobs = cur.rowcount
-                conn.commit()
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.Error:
-                pass
+            # GC 不能占用前台的 5 秒写锁预算。读者持有快照时留待下次截断。
+            conn.execute("PRAGMA busy_timeout=0")
+            cur = conn.execute(
+                "DELETE FROM async_jobs WHERE id IN (SELECT id FROM async_jobs "
+                "WHERE status IN ('completed', 'failed') ORDER BY updated_at DESC LIMIT -1 OFFSET ?)",
+                (max(0, max_finished_jobs),),
+            )
+            conn.commit()
+            pruned_jobs = cur.rowcount
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.OperationalError as exc:
+            if not any(word in str(exc).lower() for word in ("locked", "busy")):
+                raise
         finally:
             conn.close()
         return {"pruned_jobs": pruned_jobs}

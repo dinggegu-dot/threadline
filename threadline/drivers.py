@@ -10,12 +10,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -95,6 +97,7 @@ _AGY_MODELS_MEM_CACHE: dict[tuple[str, int], tuple[float, list[str]]] = {}
 # (exe_str, settings_mtime_ns) -> (ts, auth_bool)
 _CLAUDE_AUTH_MEM_CACHE: dict[tuple[str, int], tuple[float, bool]] = {}
 _IN_FLIGHT_REFRESH: set[str] = set()
+_REFRESH_COOLDOWN: dict[str, float] = {}
 
 _MODELS_CACHE_TTL_SEC = 1800.0
 _MODELS_STALE_TTL_SEC = 86400.0
@@ -104,7 +107,7 @@ _CLAUDE_AUTH_CACHE_TTL_SEC = 600.0
 def _spawn_bg_refresh_once(refresh_key: str, fn, *args, **kwargs) -> None:
     """去重启动后台静默探测刷新线程，防止过期缓存并发触发多个 CLI 子进程。"""
     with _PROBE_LOCK:
-        if refresh_key in _IN_FLIGHT_REFRESH:
+        if refresh_key in _IN_FLIGHT_REFRESH or time.monotonic() < _REFRESH_COOLDOWN.get(refresh_key, 0):
             return
         _IN_FLIGHT_REFRESH.add(refresh_key)
 
@@ -114,20 +117,25 @@ def _spawn_bg_refresh_once(refresh_key: str, fn, *args, **kwargs) -> None:
         finally:
             with _PROBE_LOCK:
                 _IN_FLIGHT_REFRESH.discard(refresh_key)
+                # CLI 持续异常时，避免每次状态轮询都拉起新子进程。
+                _REFRESH_COOLDOWN[refresh_key] = time.monotonic() + 60.0
 
-    threading.Thread(target=_runner, daemon=True, name="tl-probe-swr").start()
-
-
-def _load_sandbox_runtime_overrides(workspace: Path) -> tuple[list[str], list[Path], Path | None, Path | None]:
-    """若目标目录为 Threadline 水合隔离沙箱，提取虚拟环境 PATH、只读依赖源目录及专属 TMPDIR/PYCACHE。"""
-    meta_file = workspace / ".threadline-sandbox.json"
     try:
-        if not meta_file.is_file():
-            return [], [], None, None
-        meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        if not isinstance(meta, dict):
-            return [], [], None, None
-    except (OSError, ValueError):
+        threading.Thread(target=_runner, daemon=True, name="tl-probe-swr").start()
+    except RuntimeError:
+        with _PROBE_LOCK:
+            _IN_FLIGHT_REFRESH.discard(refresh_key)
+
+
+def _load_sandbox_runtime_overrides(workspace: Path, paths: BridgePaths) -> tuple[list[str], list[Path], Path | None, Path | None]:
+    """若目标目录为 Threadline 水合隔离沙箱，提取虚拟环境 PATH、只读依赖源目录及专属 TMPDIR/PYCACHE。"""
+    from .sandbox import load_sandbox_metadata
+
+    # 普通项目自带的同名文件不具备修改 CLI 搜索路径或 Seatbelt 读权限的资格。
+    if workspace.resolve().parent != paths.worktrees_dir.resolve():
+        return [], [], None, None
+    meta = load_sandbox_metadata(workspace)
+    if meta is None:
         return [], [], None, None
 
     extra_bins: list[str] = []
@@ -181,9 +189,16 @@ def _save_disk_probe_cache(cache_file: Path | None, updater) -> None:
     if cache_file is None:
         return
     try:
-        data = _load_disk_probe_cache(cache_file)
-        updater(data)
-        atomic_write_private_json(cache_file, data)
+        cache_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # 锁独立文件，原子替换 JSON 后锁仍有效；跨 MCP/worker 也不会丢失其它缓存分区。
+        fd = os.open(str(cache_file) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            data = _load_disk_probe_cache(cache_file)
+            updater(data)
+            atomic_write_private_json(cache_file, data)
+        finally:
+            os.close(fd)
     except OSError:
         pass
 
@@ -315,9 +330,6 @@ def build_generic_seatbelt_policy(
     if sandbox == "workspace-write":
         rules.append('(allow file-write* (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))')
 
-    for sdir in sensitive_dirs:
-        rules.append(f"(deny file-read* file-write* (subpath {lit(sdir)}))")
-
     if sandbox == "workspace-write":
         rules.append(f"(allow file-read* file-write* (subpath {lit(workspace)}))")
     else:
@@ -337,6 +349,9 @@ def build_generic_seatbelt_policy(
 
     rules.append(f"(allow file-read* file-write* (subpath {lit(staging)}))")
     rules.append(f"(deny file-write* (literal {lit(program)}))")
+    # 最终拒绝规则必须晚于工作区及依赖读授权，防止嵌套路径重开凭据目录。
+    for sdir in sensitive_dirs:
+        rules.append(f"(deny file-read* file-write* (subpath {lit(sdir)}))")
     rules.append("(deny network-inbound)")
     rules.append("(deny network-bind)")
     rules.append('(allow network-bind (local ip "localhost:*"))')
@@ -484,7 +499,7 @@ class CodexBridgeDriver:
     ) -> PeerRunResult:
         started = time.monotonic()
         effort = _EFFORT_BY_DEPTH.get(depth, "medium")
-        extra_bins, _, sb_tmp, sb_pyc = _load_sandbox_runtime_overrides(workspace)
+        extra_bins, _, sb_tmp, sb_pyc = _load_sandbox_runtime_overrides(workspace, self.paths)
         with tempfile.TemporaryDirectory(prefix="threadline-codex-") as tmp_str:
             tmp_dir = Path(tmp_str)
             schema_file = tmp_dir / "schema.json"
@@ -561,7 +576,7 @@ class CodexBridgeDriver:
             thread_id = resume_id or ""
             last_agent_text = ""
             evidence: list[dict[str, Any]] = []
-            stdout_lines: list[str] = []
+            stdout_text = ""
             stderr_chunks: list[bytes] = []
             turn_done = False
 
@@ -572,6 +587,7 @@ class CodexBridgeDriver:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     cwd=str(workspace),
+                    start_new_session=True,
                     env=env,
                 )
             except OSError as exc:
@@ -580,7 +596,12 @@ class CodexBridgeDriver:
             def _drain_stderr() -> None:
                 assert proc.stderr is not None
                 try:
-                    stderr_chunks.append(proc.stderr.read())
+                    with proc.stderr:
+                        while True:
+                            chunk = proc.stderr.read(8192)
+                            if not chunk:
+                                break
+                            stderr_chunks[:] = [(b"".join(stderr_chunks) + chunk)[-16384:]]
                 except OSError:
                     pass
 
@@ -590,8 +611,8 @@ class CodexBridgeDriver:
             def _write_stdin() -> None:
                 assert proc.stdin is not None
                 try:
-                    proc.stdin.write(prompt.encode("utf-8"))
-                    proc.stdin.close()
+                    with proc.stdin:
+                        proc.stdin.write(prompt.encode("utf-8"))
                 except OSError:
                     pass
 
@@ -604,9 +625,12 @@ class CodexBridgeDriver:
             def _kill_on_timeout() -> None:
                 timed_out.set()
                 try:
-                    proc.kill()
-                except OSError:
+                    # CLI 的后代可能仍持有 stdout，单杀父进程会卡在 readline。
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
                     pass
+                except OSError:
+                    proc.kill()
 
             watchdog = threading.Timer(timeout_sec, _kill_on_timeout)
             watchdog.daemon = True
@@ -619,7 +643,7 @@ class CodexBridgeDriver:
                     if not raw_bytes:
                         break
                     raw_line = raw_bytes.decode("utf-8", errors="replace").strip()
-                    stdout_lines.append(raw_line)
+                    stdout_text = (stdout_text + "\n" + raw_line[-400:])[-400:]
                     if not raw_line.startswith("{"):
                         continue
                     try:
@@ -634,7 +658,7 @@ class CodexBridgeDriver:
                         itype = item.get("type")
                         if itype == "agent_message" and item.get("text"):
                             last_agent_text = str(item["text"])
-                        elif itype in ("command_execution", "file_read", "file_change"):
+                        elif len(evidence) < 25 and itype in ("command_execution", "file_read", "file_change"):
                             evidence.append({
                                 "type": itype,
                                 "detail": str(item.get("command") or item.get("path") or "")[:240],
@@ -645,6 +669,7 @@ class CodexBridgeDriver:
                         break
             finally:
                 watchdog.cancel()
+                proc.stdout.close()
                 if timed_out.is_set():
                     try:
                         proc.wait(timeout=2.0)
@@ -666,9 +691,13 @@ class CodexBridgeDriver:
                     try:
                         proc.wait(timeout=rem)
                     except subprocess.TimeoutExpired:
-                        timed_out.set()
-                        proc.kill()
+                        _kill_on_timeout()
                         proc.wait(timeout=2.0)
+                if turn_done:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
+                        pass
                 err_thread.join(timeout=1.0)
                 in_thread.join(timeout=1.0)
 
@@ -676,7 +705,6 @@ class CodexBridgeDriver:
                 raise DriverInvocationError("timeout", f"Codex 调用超过 {timeout_sec} 秒超时")
 
             duration_ms = int((time.monotonic() - started) * 1000)
-            stdout_text = "\n".join(stdout_lines)
             stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
 
             if last_msg_file.is_file():
@@ -1030,7 +1058,7 @@ class AgyBridgeDriver:
     ) -> PeerRunResult:
         started = time.monotonic()
         effort = _EFFORT_BY_DEPTH.get(depth, "medium")
-        extra_bins, hydrated_ro, sb_tmp, sb_pyc = _load_sandbox_runtime_overrides(workspace)
+        extra_bins, hydrated_ro, sb_tmp, sb_pyc = _load_sandbox_runtime_overrides(workspace, self.paths)
         merged_ro_paths = tuple(dict.fromkeys((*extra_read_paths, *hydrated_ro)))
         with tempfile.TemporaryDirectory(prefix="threadline-agy-", dir="/private/tmp") as tmp_str:
             staging = Path(tmp_str).resolve()
@@ -1439,7 +1467,7 @@ class ClaudeBridgeDriver:
         timeout_sec: int,
     ) -> PeerRunResult:
         started = time.monotonic()
-        extra_bins, hydrated_ro, sb_tmp, sb_pyc = _load_sandbox_runtime_overrides(workspace)
+        extra_bins, hydrated_ro, sb_tmp, sb_pyc = _load_sandbox_runtime_overrides(workspace, self.paths)
         merged_ro_paths = tuple(dict.fromkeys((*extra_read_paths, *hydrated_ro)))
         with tempfile.TemporaryDirectory(prefix="threadline-claude-", dir="/private/tmp") as tmp_str:
             staging = Path(tmp_str).resolve()
