@@ -1,6 +1,6 @@
 # Threadline v5.1 · 双平台双向专长共生、原地视觉救场与零垃圾隔离监工引擎
 
-> **不造第三方套壳 UI，不买中转云 API，不留一丝工程垃圾——无论你从 Antigravity 还是从 Codex 开局，都能留在当前窗口调用对端最强长板：在 Antigravity 聊透方案可派 Codex 在水合隔离区严谨写后端跑单测（`peer_delegate`）；在 Codex 觉得网页/交互太糙太工程师化，可原地召唤 Antigravity 通过无头 Chrome 实拍真图重塑体验并自动同沙箱前后端联调（`peer_elevate`）。合入瞬间全部临时沙箱与截图阅后即焚。**
+> **不造第三方套壳 UI，不买中转云 API，不留一丝工程垃圾——无论你从 Antigravity 还是从 Codex 开局，都能留在当前窗口调用对端最强长板：在 Antigravity 聊透方案可派 Codex 在水合隔离区严谨写后端跑单测（`peer_delegate`）；在 Codex 觉得网页/交互太糙太工程师化，可原地召唤 Antigravity 通过无头 Chrome 实拍真图重塑体验并自动同沙箱前后端联调（`peer_elevate`）。默认在合入或丢弃后清除隔离沙箱与临时截图。**
 
 [设计初衷](#一设计初衷为什么会有-threadline) · [v5 核心升级](#二核心机制前店后厂如何契约派单双层监工与无损合入) · [信息呈现与状态治理](#三信息呈现与状态治理为什么切软件不丢进度与硬约束) · [技术框架与代码/模型边界](#四技术框架哪些由代码执行哪些由模型处理) · [快速挂载与实机验证](#五两分钟一键挂载与回归验证)
 
@@ -21,6 +21,8 @@
 
 ---
 
+升级前请先处理需要保留的旧 v5 在途工单。缺少仓外校验摘要的旧隔离区需重新派单。合入前会检查验收状态和文件指纹，`force=true` 也不能跳过这两项。多文件更新逐个原子替换，写入异常时尝试恢复。详见[审计结果与验证边界](docs/AUDIT-v5.1.md)。
+
 ## 二、核心机制：前店后厂如何契约派单、双层监工与无损合入？
 
 Threadline 将任意本地 AI 编程软件抽象为统一的 **可插拔适配器协议**（零拷贝本地会话直读 + 过期秒回 SWR 探测缓存 + 安全沙箱执行 + 原生 `session_id` 续聊 + `code`/`prose` 双模输出），内置四大一等公民引擎并通过 `~/.local/share/threadline/harnesses.json` 支持零代码接入未来新 CLI：
@@ -34,7 +36,7 @@ Threadline 将任意本地 AI 编程软件抽象为统一的 **可插拔适配�
    - 非 Git 目录（如简历目录、独立方案文件夹）自动通过 macOS APFS `cp -c` 建立零双倍空间占用的写时复制隔离副本，体验与代码仓完全统一。
 3. **多工单并行雷达、沙箱预追平合体测试与一键撤回（`peer_apply`）**：
    - 每张工单拥有可读 `task_slug`，派单前自动扫描在途工单文件交集预警（支持 `stack_on` 堆叠），多单并行时拦截含糊 `"latest"` 防串单；
-   - `action="apply"` 若检测到主目录在派单期间有新增改动（如刚合入了并行单 A），**先在当前隔离沙箱内追平主目录差异并重跑合体测试**，全绿后再建立仓外 `0600` 逐文件原件备份包原子落入主目录；`action="undo"` 随时凭备份包逐字节无损回滚。
+   - `action="apply"` 若检测到主目录在派单期间有新增改动（如刚合入了并行单 A），**先在当前隔离沙箱内追平主目录差异并重跑合体测试**，全绿后再建立仓外 `0600` 逐文件原件备份包原子落入主目录；`action="undo"` 在备份保留期内按原字节撤回。每项目最多保留 3 份 24 小时内的撤回包，成功撤回即删除。
 4. **双向长板释放（`output_mode="prose"`）与脱离父进程的真后台执行器**：
    - 工程默认路由 `codex`；润色简历、打磨文案或方案叙事支持 `output_mode="prose"`（默认路由 `antigravity`，免除紧凑 JSON 束缚，保住文字呼吸感与活人味）；
    - `background=true` / `async_mode=true` 拉起 `start_new_session` 独立后台子进程（带 `0600` 阶段日志、有界并发锁与孤儿 PID 存活自愈），关掉宿主窗口也不丢单；探测缓存过期也 `<5ms` 先返回旧快照并后台静默刷新，彻底消除冷启动卡顿。
@@ -48,7 +50,7 @@ Threadline 将任意本地 AI 编程软件抽象为统一的 **可插拔适配�
 - **Return Here, Persist There + 未读脉冲（`inbox_pulse`）**：跨端结果原地呈现且脱敏落盘到本机 `0600` 账本（`~/.local/share/threadline/ledger.sqlite`）；一旦对端投递了交接便签或后台异步单跑完，下次调用任意 Threadline 工具即自动附带 1 行 `inbox_pulse` 提醒。
 - **双层共享记忆板（`peer_pin_memory`）**：支持 `project`（默认）与 `global`（跨工作区共享）双层作用域，支持 `add` / `upsert`（按 `key`/`title` 幂等覆盖并留存 `supersedes_id` 审计链）/ `batch_upsert` / `list` / `remove` 与可选 `ttl_hours` 过期时间，跨端呼叫按 `constraint` 最高优先最多注入 25 条。
 - **项目短别名 + 可选 `workspace` + 平行目录组（`peer_link_workspaces`）**：所有工具均可省略 `workspace`（默认当前目录）或直接传短别名（如 `afr` / `threadline` / `finance`）；同时严格保持未绑定嵌套独立子 Git 仓库的边界隔离。
-- **紧凑报文（Compact Envelope）**：MCP stdio 输出紧凑 JSON，默认去除重复会话块与冗余模型列表，大幅节省宿主上下文 Token（`verbose=true` 按需展开全量）。
+- **紧凑报文（Compact Envelope）**：MCP stdio 输出紧凑 JSON，默认去除重复会话块与冗余模型列表，大幅节省宿主上下文 Token（单条工具 JSON 文本上限 32 KiB，超限时返回 `truncated=true`）。
 
 ![Threadline 信息呈现与状态治理：项目置顶共识板、广播信箱、平行目录项目组与磁盘真相校准](docs/assets/threadline-shared-state.png)
 

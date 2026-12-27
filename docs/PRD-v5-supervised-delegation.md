@@ -10,10 +10,10 @@
 - **改完后怎样使用**：
   - 在 Antigravity 中定好方案后直接调用 **`peer_delegate`**：按《5+3 施工契约》自动创建带只读虚拟环境软链的 Git 水合工作树或非 Git APFS 写时复制隔离区，默认派发 `codex` 施工；
   - **双层自动监工（默认累计 ≤2 轮）**：第 1 层由 Threadline 在 Seatbelt 沙箱内独立运行 `verify_cmds`、核查 `file_scope` 越界与 `verbatim_locks` 原样锁死文案，失败直接 `resume` 原会话打回修补（遇环境阻断或重复同错即时熔断）；第 2 层由主脑核对 `required_cases` 与 `assumptions`，未达标直接调用 **`peer_iterate`** 在同一隔离区继续可写返工；
-  - **点头安全落盘与后悔药（`peer_apply`）**：主目录在合入前零修改；`action="apply"` 若检测到主目录期间发生过新增改动（如先合入了并行工单 A），先在当前隔离沙箱内追平主目录差异并重跑合体测试，通过后再生成仓外 `0600` 逐文件原件备份包原子落盘；合入后随时可通过 `action="undo"` 逐字节无损回滚。
+  - **点头安全落盘与后悔药（`peer_apply`）**：主目录在合入前零修改；`action="apply"` 若检测到主目录期间发生过新增改动（如先合入了并行工单 A），先在当前隔离沙箱内追平主目录差异并重跑合体测试，通过后再生成仓外 `0600` 逐文件原件备份包原子落盘；在撤回包保留期内可通过 `action="undo"` 逐字节无损回滚。
   - **双向长板与零冷卡顿**：支持 `output_mode="prose"` 无 JSON 束缚纯原稿通道（默认路由 `antigravity`）；SWR 缓存过期秒回 + 后台静默刷新；`background=true` 脱离父进程独立运行并自愈孤儿 PID。
 - **验收操作与预期结果**：
-  1. 离线全量单测 `python3 -B scripts/check.py`：涵盖 v4 全部回归 + v5 AST 切片、水合环境、非 Git 隔离与 `undo`、硬门禁自动打回与熔断、双单并行防串与沙箱预追平合体测试、README ↔ MCP 15 项注解一致性，100% 通过；
+  1. 离线全量单测 `python3 -B scripts/check.py`：涵盖 v4 全部回归 + v5 AST 切片、水合环境、非 Git 隔离与 `undo`、硬门禁自动打回与熔断、双单并行防串与沙箱预追平合体测试、README ↔ MCP 16 项注解一致性，100% 通过；
   2. 真机闭环探针 `python3 -B scripts/live_probe.py --mode delegate-loop --depth fast`：在隔离环境真实跑通 `Antigravity -> Codex` 契约派单、实测验收、`peer_iterate` 原隔离区连续微调、`peer_apply` 合入及 `undo` 无损撤回。
 
 ## 2. 核心模块与契约边界
@@ -40,3 +40,7 @@
    - 无头 Chrome 临时 Profile（`/private/tmp/tl-chrome-*`）与临时预览服务进程组在 `finally` 块当场销毁；
    - 截图仅暂存于隔离沙箱 `.threadline-tmp/shots/`（每单封顶 4 张），`peer_apply(apply|discard)` 当场整目录物理删除，主项目目录全过程 0 临时文件；
    - `prune_threadline_storage` 环形限制每项目最多保留 3 份 24h 内 `undo` 备份包（`undo` 后即刻删除）、运行日志封顶 15 条、SQLite 执行 `wal_checkpoint(TRUNCATE)`，且 `install_local_mcp.py` 改为内容幂等写盘 + 单备份滚动。
+
+## 4. 合入与回退的验收边界
+
+[专项审计与验证记录](AUDIT-v5.1.md)列出支持的升级路径、失败补偿和实测范围。硬门禁未通过、元数据不可信或变更摘要失配时拒绝合入。验收时可在隔离副本手改已通过的文件，确认 force 也无法绕过摘要检查。逐文件替换失败时回滚本次已写文件，撤回前先校验所有备份。
