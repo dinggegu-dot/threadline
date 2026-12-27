@@ -133,6 +133,18 @@ _EXCHANGE_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("resumed_from_session", "TEXT NOT NULL DEFAULT ''"),
     ("project_key", "TEXT NOT NULL DEFAULT ''"),
     ("snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("task_slug", "TEXT NOT NULL DEFAULT ''"),
+    ("spec_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("verify_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("undo_bundle_path", "TEXT NOT NULL DEFAULT ''"),
+    ("auto_fix_used", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+_JOB_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("worker_pid", "INTEGER NOT NULL DEFAULT 0"),
+    ("stage", "TEXT NOT NULL DEFAULT ''"),
+    ("task_slug", "TEXT NOT NULL DEFAULT ''"),
+    ("run_log_path", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _PIN_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -273,8 +285,10 @@ class BridgeLedger:
             self._migrate_table(conn, "exchanges", _EXCHANGE_MIGRATIONS)
             self._migrate_table(conn, "project_pins", _PIN_MIGRATIONS)
             self._migrate_table(conn, "inbox_messages", _INBOX_MIGRATIONS)
+            self._migrate_table(conn, "async_jobs", _JOB_MIGRATIONS)
 
             conn.execute("CREATE INDEX IF NOT EXISTS idx_exchanges_proj_time ON exchanges(project_key, created_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_exchanges_proj_slug ON exchanges(project_key, task_slug, created_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pins_proj_active ON project_pins(project_key, active, created_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pins_proj_slug ON project_pins(project_key, slug, active)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_proj_time ON inbox_messages(project_key, created_at DESC)")
@@ -371,6 +385,11 @@ class BridgeLedger:
         round_index: int = 1,
         resumed_from_session: str = "",
         snapshot: dict[str, Any] | None = None,
+        task_slug: str = "",
+        spec: dict[str, Any] | None = None,
+        verify_report: dict[str, Any] | None = None,
+        undo_bundle_path: str = "",
+        auto_fix_used: int = 0,
     ) -> dict[str, Any]:
         ex_id = f"ex-{uuid.uuid4().hex[:12]}"
         ts = time.time()
@@ -381,6 +400,8 @@ class BridgeLedger:
         resp_str = json.dumps(response, ensure_ascii=False)
         ev_str = json.dumps(evidence or [], ensure_ascii=False)
         snap_str = json.dumps(snapshot or {}, ensure_ascii=False)
+        spec_str = json.dumps(spec or {}, ensure_ascii=False)
+        ver_str = json.dumps(verify_report or {}, ensure_ascii=False)
         conn = self._connect()
         try:
             conn.execute(
@@ -390,8 +411,9 @@ class BridgeLedger:
                     source_runtime, target_runtime, target_model, target_session_id,
                     sandbox_mode, task, dissatisfaction, summary,
                     response_json, evidence_json, worktree_path, worktree_digest, status,
-                    parent_exchange_id, round_index, resumed_from_session, snapshot_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    parent_exchange_id, round_index, resumed_from_session, snapshot_json,
+                    task_slug, spec_json, verify_json, undo_bundle_path, auto_fix_used
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ex_id, ts, iso, ws_str, proj_key, kind,
@@ -400,11 +422,12 @@ class BridgeLedger:
                     resp_str, ev_str,
                     worktree_path, worktree_digest, status,
                     parent_exchange_id, int(round_index), resumed_from_session, snap_str,
+                    str(task_slug or ""), spec_str, ver_str, str(undo_bundle_path or ""), int(auto_fix_used),
                 ),
             )
             if self._fts_enabled:
                 try:
-                    blob = f"{task} {dissatisfaction} {summary} {resp_str}"
+                    blob = f"{task_slug} {task} {dissatisfaction} {summary} {resp_str}"
                     conn.execute(
                         "INSERT INTO ledger_fts (doc_id, doc_type, project_key, content) VALUES (?, 'exchange', ?, ?)",
                         (ex_id, proj_key, blob),
@@ -434,12 +457,29 @@ class BridgeLedger:
             "round_index": int(round_index),
             "resumed_from_session": resumed_from_session,
             "snapshot": snapshot or {},
+            "task_slug": str(task_slug or ""),
+            "spec": spec or {},
+            "verify_report": verify_report or {},
+            "undo_bundle_path": str(undo_bundle_path or ""),
+            "auto_fix_used": int(auto_fix_used),
         }
 
-    def update_exchange_status(self, exchange_id: str, status: str) -> bool:
+    def update_exchange_status(self, exchange_id: str, status: str, *, undo_bundle_path: str = "", task_slug: str = "", project_key: str = "") -> bool:
         conn = self._connect()
         try:
-            cur = conn.execute("UPDATE exchanges SET status = ? WHERE id = ?", (status, exchange_id))
+            if undo_bundle_path:
+                cur = conn.execute(
+                    "UPDATE exchanges SET status = ?, undo_bundle_path = ? WHERE id = ?",
+                    (status, undo_bundle_path, exchange_id),
+                )
+            else:
+                cur = conn.execute("UPDATE exchanges SET status = ? WHERE id = ?", (status, exchange_id))
+            # 同步更新同一 task_slug 链路上的前序轮次状态，防止多轮迭代后前序节点残留在活跃列表
+            if task_slug and project_key:
+                conn.execute(
+                    "UPDATE exchanges SET status = ? WHERE project_key = ? AND task_slug = ? AND status NOT IN ('applied', 'discarded', 'undone')",
+                    (status, project_key, task_slug),
+                )
             conn.commit()
             return cur.rowcount > 0
         finally:
@@ -448,10 +488,20 @@ class BridgeLedger:
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         keys = set(row.keys())
         snap_raw = row["snapshot_json"] if "snapshot_json" in keys else "{}"
+        spec_raw = row["spec_json"] if "spec_json" in keys else "{}"
+        ver_raw = row["verify_json"] if "verify_json" in keys else "{}"
         try:
             snap_obj = json.loads(snap_raw or "{}")
         except ValueError:
             snap_obj = {}
+        try:
+            spec_obj = json.loads(spec_raw or "{}")
+        except ValueError:
+            spec_obj = {}
+        try:
+            ver_obj = json.loads(ver_raw or "{}")
+        except ValueError:
+            ver_obj = {}
         return {
             "id": row["id"],
             "created_at": row["created_at"],
@@ -476,6 +526,11 @@ class BridgeLedger:
             "round_index": int(row["round_index"]) if "round_index" in keys else 1,
             "resumed_from_session": row["resumed_from_session"] if "resumed_from_session" in keys else "",
             "snapshot": snap_obj if isinstance(snap_obj, dict) else {},
+            "task_slug": str(row["task_slug"]) if "task_slug" in keys else "",
+            "spec": spec_obj if isinstance(spec_obj, dict) else {},
+            "verify_report": ver_obj if isinstance(ver_obj, dict) else {},
+            "undo_bundle_path": str(row["undo_bundle_path"]) if "undo_bundle_path" in keys else "",
+            "auto_fix_used": int(row["auto_fix_used"]) if "auto_fix_used" in keys else 0,
         }
 
     def recent_for_workspace(
@@ -521,9 +576,102 @@ class BridgeLedger:
             workspace,
             linked_workspaces=linked_workspaces,
             limit=1,
-            kinds=("audit", "optimize", "reply", "try_worktree"),
+            kinds=("audit", "optimize", "reply", "try_worktree", "delegate", "iterate", "elevate"),
         )
         return items[0] if items else None
+
+    def list_delegation_heads(
+        self,
+        workspace: Path,
+        *,
+        linked_workspaces: Iterable[Path] = (),
+        include_closed: bool = False,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """按 task_slug（兼容无 slug 的旧 try_worktree）聚合返回每个隔离施工单的最新链头。"""
+        raw_items = self.recent_for_workspace(
+            workspace,
+            linked_workspaces=linked_workspaces,
+            limit=max(limit * 4, 60),
+            kinds=("delegate", "iterate", "try_worktree", "elevate"),
+        )
+        heads: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        closed_statuses = {"applied", "discarded", "undone"}
+        for item in raw_items:
+            key = item.get("task_slug") or item["id"]
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            if not include_closed and item.get("status") in closed_statuses:
+                continue
+            heads.append(item)
+            if len(heads) >= limit:
+                break
+        return heads
+
+    def resolve_delegation_head(
+        self,
+        workspace: Path,
+        identifier: str = "latest",
+        *,
+        linked_workspaces: Iterable[Path] = (),
+        target_state: str = "active",
+    ) -> dict[str, Any]:
+        """按 task_slug / exchange_id / 'latest' 精准定位工单最新链头；并发存在 >=2 张活跃工单时拒绝含糊 latest。"""
+        ident = str(identifier or "latest").strip()
+        heads = self.list_delegation_heads(
+            workspace,
+            linked_workspaces=linked_workspaces,
+            include_closed=(target_state != "active"),
+            limit=40,
+        )
+        if target_state == "applied":
+            candidates = [h for h in heads if h.get("status") == "applied" and h.get("undo_bundle_path")]
+        else:
+            candidates = [h for h in heads if h.get("status") not in ("applied", "discarded", "undone")]
+
+        if not ident or ident.lower() == "latest":
+            if not candidates:
+                msg = (
+                    "当前项目组没有可供撤回（undo）的已合入工单"
+                    if target_state == "applied" else
+                    "当前项目组没有待处理的活跃隔离施工单（请先调用 peer_delegate）"
+                )
+                raise ValueError(msg)
+            if target_state == "active" and len(candidates) >= 2:
+                desc = "；".join(
+                    f"{c.get('task_slug') or c['id']} (status={c['status']}, round={c['round_index']})"
+                    for c in candidates[:8]
+                )
+                raise ValueError(
+                    f"当前项目组同时存在 {len(candidates)} 张活跃隔离施工单，为防止串单已拦截含糊 'latest'。"
+                    f"请显式指定 task_slug：{desc}"
+                )
+            return candidates[0]
+
+        if ident.startswith("ex-"):
+            exact = self.get(ident)
+            if exact is None:
+                raise ValueError(f"未在共享账本中找到工单记录：{ident}")
+            if not self.workspace_in_group(exact["workspace"], workspace, linked_workspaces=linked_workspaces):
+                raise ValueError(f"拒绝跨项目访问工单：{ident} 不属于当前工作区或关联项目组")
+            slug = exact.get("task_slug") or ""
+            if slug:
+                for h in heads:
+                    if h.get("task_slug") == slug:
+                        return h
+            return exact
+
+        norm_slug = ident.lower()
+        for h in heads:
+            if (h.get("task_slug") or "").lower() == norm_slug:
+                if target_state == "applied" and h.get("status") != "applied":
+                    raise ValueError(f"工单 {ident!r} 当前状态为 {h.get('status')!r}，尚未合入，无法执行 undo")
+                if target_state == "active" and h.get("status") in ("applied", "discarded", "undone"):
+                    raise ValueError(f"工单 {ident!r} 已结单（status={h.get('status')!r}），无法继续返工或重复合入")
+                return h
+        raise ValueError(f"当前项目组未找到名为 {ident!r} 的隔离施工单")
 
     def get(self, exchange_id: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -1156,6 +1304,11 @@ class BridgeLedger:
         source_runtime: str,
         target_runtime: str,
         task: str,
+        task_slug: str = "",
+        status: str = "running",
+        stage: str = "queued",
+        worker_pid: int = 0,
+        run_log_path: str = "",
     ) -> dict[str, Any]:
         job_id = f"job-{uuid.uuid4().hex[:10]}"
         ts = time.time()
@@ -1169,10 +1322,14 @@ class BridgeLedger:
                 """
                 INSERT INTO async_jobs (
                     id, created_at, updated_at, created_iso, workspace, project_key,
-                    kind, source_runtime, target_runtime, status, task
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+                    kind, source_runtime, target_runtime, status, task,
+                    worker_pid, stage, task_slug, run_log_path
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (job_id, ts, ts, iso, ws_str, proj_key, kind, source_runtime, target_runtime, task),
+                (
+                    job_id, ts, ts, iso, ws_str, proj_key, kind, source_runtime, target_runtime,
+                    status, task, int(worker_pid), stage, task_slug, run_log_path,
+                ),
             )
             conn.commit()
         finally:
@@ -1187,45 +1344,88 @@ class BridgeLedger:
             "kind": kind,
             "source_runtime": source_runtime,
             "target_runtime": target_runtime,
-            "status": "running",
+            "status": status,
             "task": task,
+            "worker_pid": int(worker_pid),
+            "stage": stage,
+            "task_slug": task_slug,
+            "run_log_path": run_log_path,
         }
 
     def update_job(
         self,
         job_id: str,
         *,
-        status: str,
-        result_exchange_id: str = "",
+        status: str | None = None,
+        result_exchange_id: str | None = None,
         result: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
-        duration_ms: int = 0,
+        duration_ms: int | None = None,
+        worker_pid: int | None = None,
+        stage: str | None = None,
+        run_log_path: str | None = None,
     ) -> None:
         ts = time.time()
+        sets = ["updated_at = ?"]
+        vals: list[Any] = [ts]
+        if status is not None:
+            sets.append("status = ?")
+            vals.append(status)
+        if result_exchange_id is not None:
+            sets.append("result_exchange_id = ?")
+            vals.append(result_exchange_id)
+        if result is not None:
+            sets.append("result_json = ?")
+            vals.append(json.dumps(result, ensure_ascii=False))
+        if error is not None:
+            sets.append("error_json = ?")
+            vals.append(json.dumps(error, ensure_ascii=False))
+        if duration_ms is not None:
+            sets.append("duration_ms = ?")
+            vals.append(int(duration_ms))
+        if worker_pid is not None:
+            sets.append("worker_pid = ?")
+            vals.append(int(worker_pid))
+        if stage is not None:
+            sets.append("stage = ?")
+            vals.append(stage)
+        if run_log_path is not None:
+            sets.append("run_log_path = ?")
+            vals.append(run_log_path)
+        vals.append(job_id)
         conn = self._connect()
         try:
-            conn.execute(
-                """
-                UPDATE async_jobs
-                SET updated_at = ?, status = ?, result_exchange_id = ?, result_json = ?, error_json = ?, duration_ms = ?
-                WHERE id = ?
-                """,
-                (
-                    ts,
-                    status,
-                    result_exchange_id,
-                    json.dumps(result or {}, ensure_ascii=False),
-                    json.dumps(error or {}, ensure_ascii=False),
-                    int(duration_ms),
-                    job_id,
-                ),
-            )
+            conn.execute(f"UPDATE async_jobs SET {', '.join(sets)} WHERE id = ?", vals)
             conn.commit()
         finally:
             conn.close()
 
+    def _reconcile_job_row_if_dead(self, job_dict: dict[str, Any]) -> dict[str, Any]:
+        """若后台独立进程 worker_pid 已不存在且任务仍标为 running/queued，自动收敛为 failed 防僵尸单。"""
+        if job_dict["status"] not in ("queued", "running"):
+            return job_dict
+        pid = int(job_dict.get("worker_pid") or 0)
+        if pid <= 0 or pid == os.getpid():
+            return job_dict
+        alive = True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+        except PermissionError:
+            alive = True
+        if not alive:
+            err = {"code": "worker_terminated", "message": f"后台独立工作进程（pid={pid}）已退出，任务未完成"}
+            self.update_job(job_dict["job_id"], status="failed", error=err, stage="terminated")
+            job_dict = dict(job_dict)
+            job_dict["status"] = "failed"
+            job_dict["error"] = err
+            job_dict["stage"] = "terminated"
+        return job_dict
+
     def _job_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
-        return {
+        keys = set(r.keys())
+        raw = {
             "job_id": r["id"],
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
@@ -1240,7 +1440,12 @@ class BridgeLedger:
             "result": json.loads(r["result_json"] or "{}"),
             "error": json.loads(r["error_json"] or "{}"),
             "duration_ms": int(r["duration_ms"] or 0),
+            "worker_pid": int(r["worker_pid"] or 0) if "worker_pid" in keys else 0,
+            "stage": str(r["stage"] or "") if "stage" in keys else "",
+            "task_slug": str(r["task_slug"] or "") if "task_slug" in keys else "",
+            "run_log_path": str(r["run_log_path"] or "") if "run_log_path" in keys else "",
         }
+        return self._reconcile_job_row_if_dead(raw)
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -1292,11 +1497,41 @@ class BridgeLedger:
         cnt = 0
         try:
             for r in conn.execute(
-                f"SELECT workspace FROM async_jobs WHERE project_key IN ({ph}) AND status IN ({sph})",
+                f"SELECT id, workspace, status, worker_pid FROM async_jobs WHERE project_key IN ({ph}) AND status IN ({sph})",
                 (*pkeys, *statuses),
             ):
                 if is_auth(r["workspace"]):
+                    pid = int(r["worker_pid"] or 0) if "worker_pid" in r.keys() else 0
+                    if pid > 0 and pid != os.getpid():
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            continue
+                        except PermissionError:
+                            pass
                     cnt += 1
         finally:
             conn.close()
         return cnt
+
+    def compact_and_checkpoint(self, *, max_finished_jobs: int = 50) -> dict[str, int]:
+        """淘汰超额历史后台任务记录并执行 WAL TRUNCATE 检查点，防止 -wal 账本文件持续膨胀。"""
+        conn = self._connect()
+        pruned_jobs = 0
+        try:
+            rows = conn.execute(
+                "SELECT id FROM async_jobs WHERE status IN ('completed', 'failed') ORDER BY updated_at DESC"
+            ).fetchall()
+            excess_ids = [str(r["id"]) for r in rows[max_finished_jobs:]]
+            if excess_ids:
+                ph = ",".join("?" for _ in excess_ids)
+                cur = conn.execute(f"DELETE FROM async_jobs WHERE id IN ({ph})", excess_ids)
+                pruned_jobs = cur.rowcount
+                conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        finally:
+            conn.close()
+        return {"pruned_jobs": pruned_jobs}

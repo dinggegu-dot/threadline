@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 
-from . import VALID_DEPTHS, normalize_runtime
+from . import VALID_DEPTHS, VALID_OUTPUT_MODES, normalize_runtime
 from .config import BridgePaths
 from .mcp_server import main as mcp_main
 from .service import BridgeService
@@ -129,6 +129,67 @@ def main(argv: list[str] | None = None) -> int:
     p_jobs.add_argument("--id", dest="job_id", default="")
     p_jobs.add_argument("--wait", type=int, default=0)
 
+    p_del = sub.add_parser("delegate", help="按《5+3 施工契约》在统一隔离区派单施工并执行自动实测监工")
+    p_del.add_argument("goal", help="施工目标描述")
+    p_del.add_argument("--workspace", default=".")
+    p_del.add_argument("--slug", dest="task_slug", default="", help="可读短工单号")
+    p_del.add_argument("--non-goal", dest="non_goals", action="append", default=[])
+    p_del.add_argument("--touch", dest="touch_files", action="append", default=[])
+    p_del.add_argument("--reuse", dest="must_reuse", action="append", default=[])
+    p_del.add_argument("--forbid", dest="forbidden_files", action="append", default=[])
+    p_del.add_argument("--lock", dest="verbatim_locks", action="append", default=[])
+    p_del.add_argument("--verify", dest="verify_cmds", action="append", default=[])
+    p_del.add_argument("--case", dest="required_cases", action="append", default=[])
+    p_del.add_argument("--focus", dest="focus_files", action="append", default=[])
+    p_del.add_argument("--mode", dest="output_mode", choices=VALID_OUTPUT_MODES, default="code")
+    p_del.add_argument("--auto-fix", dest="auto_fix_rounds", type=int, default=2)
+    p_del.add_argument("--stack-on", default="")
+    p_del.add_argument("--allow-overlap", action="store_true")
+    p_del.add_argument("--no-dirty", action="store_true")
+    p_del.add_argument("--bg", action="store_true")
+    p_del.add_argument("--target", default=None)
+    p_del.add_argument("--model", default=None)
+    p_del.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
+    p_del.add_argument("--timeout", type=int, default=240)
+
+    p_iter = sub.add_parser("iterate", help="在同一隔离区原会话继续可写返工或微调")
+    p_iter.add_argument("feedback", help="返工或微调意见")
+    p_iter.add_argument("--workspace", default=".")
+    p_iter.add_argument("--slug", dest="task_slug", default="latest")
+    p_iter.add_argument("--verify", dest="verify_cmds", action="append", default=None)
+    p_iter.add_argument("--auto-fix", dest="auto_fix_rounds", type=int, default=1)
+    p_iter.add_argument("--auto-review", action="store_true")
+    p_iter.add_argument("--bg", action="store_true")
+    p_iter.add_argument("--model", default=None)
+    p_iter.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
+    p_iter.add_argument("--timeout", type=int, default=240)
+
+    p_app = sub.add_parser("apply", help="列出、预追平合入、丢弃、一键撤回（undo）或清理缓存（gc）")
+    p_app.add_argument("--workspace", default=".")
+    p_app.add_argument("--action", choices=("list", "apply", "discard", "undo", "gc"), default="list")
+    p_app.add_argument("--slug", dest="task_slug", default="latest")
+    p_app.add_argument("--force", action="store_true")
+    p_app.add_argument("--keep-sandbox", action="store_true")
+
+    p_elv = sub.add_parser("elevate", help="原地召唤主创引擎（默认 Antigravity）通过无头 Chrome 实拍真图重塑 UI/交互并按需前后端联调")
+    p_elv.add_argument("complaint", help="用户当前任务与对界面/交互/文案的不满描述")
+    p_elv.add_argument("--workspace", default=".")
+    p_elv.add_argument("--slug", dest="task_slug", default="")
+    p_elv.add_argument("--entry", default="", help="预览入口（如 index.html 或启动命令）")
+    p_elv.add_argument("--frontend", dest="frontend_files", action="append", default=[])
+    p_elv.add_argument("--forbid", dest="forbidden_files", action="append", default=[])
+    p_elv.add_argument("--backend-notes", default="")
+    p_elv.add_argument("--verify", dest="verify_cmds", action="append", default=[])
+    p_elv.add_argument("--no-coop", action="store_true")
+    p_elv.add_argument("--no-visual", action="store_true")
+    p_elv.add_argument("--auto-fix", dest="auto_fix_rounds", type=int, default=2)
+    p_elv.add_argument("--no-dirty", action="store_true")
+    p_elv.add_argument("--bg", action="store_true")
+    p_elv.add_argument("--target", default=None)
+    p_elv.add_argument("--model", default=None)
+    p_elv.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
+    p_elv.add_argument("--timeout", type=int, default=240)
+
     sub.add_parser("serve-mcp", help="以标准 MCP stdio 模式运行")
 
     args = parser.parse_args(argv)
@@ -167,6 +228,79 @@ def main(argv: list[str] | None = None) -> int:
         _print_json(svc.peer_search_history(ws, args.query, runtime=args.scope, limit=args.limit))
     elif args.cmd == "jobs":
         _print_json(svc.peer_jobs(ws, action=args.action, job_id=args.job_id, wait_sec=args.wait))
+    elif args.cmd == "delegate":
+        _print_json(
+            svc.peer_delegate(
+                ws,
+                args.goal,
+                task_slug=args.task_slug,
+                non_goals=args.non_goals,
+                touch_files=args.touch_files,
+                must_reuse=args.must_reuse,
+                forbidden_files=args.forbidden_files,
+                verbatim_locks=args.verbatim_locks,
+                verify_cmds=args.verify_cmds,
+                required_cases=args.required_cases,
+                focus_files=args.focus_files,
+                output_mode=args.output_mode,
+                auto_fix_rounds=args.auto_fix_rounds,
+                stack_on=args.stack_on,
+                allow_overlap=args.allow_overlap,
+                include_dirty=not args.no_dirty,
+                background=args.bg,
+                target_runtime=args.target,
+                model=args.model,
+                depth=args.depth,
+                timeout_sec=args.timeout,
+            )
+        )
+    elif args.cmd == "iterate":
+        _print_json(
+            svc.peer_iterate(
+                ws,
+                args.feedback,
+                task_slug=args.task_slug,
+                verify_cmds=args.verify_cmds,
+                auto_fix_rounds=args.auto_fix_rounds,
+                is_auto_review=args.auto_review,
+                background=args.bg,
+                model=args.model,
+                depth=args.depth,
+                timeout_sec=args.timeout,
+            )
+        )
+    elif args.cmd == "apply":
+        _print_json(
+            svc.peer_apply(
+                ws,
+                action=args.action,
+                task_slug=args.task_slug,
+                force=args.force,
+                cleanup=not args.keep_sandbox,
+            )
+        )
+    elif args.cmd == "elevate":
+        _print_json(
+            svc.peer_elevate(
+                ws,
+                args.complaint,
+                task_slug=args.task_slug,
+                entry=args.entry,
+                frontend_files=args.frontend_files,
+                forbidden_files=args.forbidden_files,
+                backend_notes=args.backend_notes,
+                verify_cmds=args.verify_cmds,
+                auto_coop=not args.no_coop,
+                auto_fix_rounds=args.auto_fix_rounds,
+                visual_check=not args.no_visual,
+                include_dirty=not args.no_dirty,
+                background=args.bg,
+                target_runtime=args.target,
+                model=args.model,
+                depth=args.depth,
+                timeout_sec=args.timeout,
+            )
+        )
     return 0
 
 

@@ -94,10 +94,75 @@ _CODESIGN_MEM_CACHE: dict[tuple[str, int, int, int, int], bool] = {}
 _AGY_MODELS_MEM_CACHE: dict[tuple[str, int], tuple[float, list[str]]] = {}
 # (exe_str, settings_mtime_ns) -> (ts, auth_bool)
 _CLAUDE_AUTH_MEM_CACHE: dict[tuple[str, int], tuple[float, bool]] = {}
+_IN_FLIGHT_REFRESH: set[str] = set()
 
 _MODELS_CACHE_TTL_SEC = 1800.0
 _MODELS_STALE_TTL_SEC = 86400.0
 _CLAUDE_AUTH_CACHE_TTL_SEC = 600.0
+
+
+def _spawn_bg_refresh_once(refresh_key: str, fn, *args, **kwargs) -> None:
+    """去重启动后台静默探测刷新线程，防止过期缓存并发触发多个 CLI 子进程。"""
+    with _PROBE_LOCK:
+        if refresh_key in _IN_FLIGHT_REFRESH:
+            return
+        _IN_FLIGHT_REFRESH.add(refresh_key)
+
+    def _runner() -> None:
+        try:
+            fn(*args, **kwargs)
+        finally:
+            with _PROBE_LOCK:
+                _IN_FLIGHT_REFRESH.discard(refresh_key)
+
+    threading.Thread(target=_runner, daemon=True, name="tl-probe-swr").start()
+
+
+def _load_sandbox_runtime_overrides(workspace: Path) -> tuple[list[str], list[Path], Path | None, Path | None]:
+    """若目标目录为 Threadline 水合隔离沙箱，提取虚拟环境 PATH、只读依赖源目录及专属 TMPDIR/PYCACHE。"""
+    meta_file = workspace / ".threadline-sandbox.json"
+    try:
+        if not meta_file.is_file():
+            return [], [], None, None
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            return [], [], None, None
+    except (OSError, ValueError):
+        return [], [], None, None
+
+    extra_bins: list[str] = []
+    ro_targets: list[Path] = []
+    for item in meta.get("hydrated_links") or []:
+        if not isinstance(item, dict):
+            continue
+        rel = str(item.get("rel_path") or "")
+        tdir = str(item.get("target_dir") or "")
+        if tdir and Path(tdir).is_dir():
+            ro_targets.append(Path(tdir).resolve())
+        if rel:
+            for sub in ("bin", ".bin"):
+                bp = workspace / rel / sub
+                if bp.is_dir():
+                    extra_bins.append(str(bp))
+    tmp_d = Path(str(meta["tmp_dir"])).resolve() if meta.get("tmp_dir") else None
+    pyc_d = Path(str(meta["pycache_dir"])).resolve() if meta.get("pycache_dir") else None
+    return extra_bins, ro_targets, tmp_d, pyc_d
+
+
+def _wrap_prose_reply(text: str) -> dict[str, Any]:
+    """将纯自然语言 Markdown 原稿包装为兼容结构，零篡改保留原始语感正文。"""
+    cleaned = (text or "").strip()
+    first_line = ""
+    for ln in cleaned.splitlines():
+        s = ln.strip().lstrip("#*- >").strip()
+        if s:
+            first_line = s[:200]
+            break
+    return {
+        "output_mode": "prose",
+        "summary": first_line or cleaned[:200],
+        "prose": cleaned,
+    }
 
 
 def _load_disk_probe_cache(cache_file: Path | None) -> dict[str, Any]:
@@ -197,7 +262,9 @@ def _validate_session_id(raw: str | None) -> str | None:
     return cleaned
 
 
-def _append_json_contract(prompt: str, schema: dict[str, Any]) -> str:
+def _append_json_contract(prompt: str, schema: dict[str, Any] | None) -> str:
+    if schema is None:
+        return prompt.rstrip() + "\n"
     schema_txt = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
     return (
         f"{prompt.rstrip()}\n\n"
@@ -406,7 +473,7 @@ class CodexBridgeDriver:
         *,
         workspace: Path,
         prompt: str,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         sandbox: str,
         chosen_model: str | None,
         depth: str,
@@ -417,11 +484,13 @@ class CodexBridgeDriver:
     ) -> PeerRunResult:
         started = time.monotonic()
         effort = _EFFORT_BY_DEPTH.get(depth, "medium")
+        extra_bins, _, sb_tmp, sb_pyc = _load_sandbox_runtime_overrides(workspace)
         with tempfile.TemporaryDirectory(prefix="threadline-codex-") as tmp_str:
             tmp_dir = Path(tmp_str)
             schema_file = tmp_dir / "schema.json"
             last_msg_file = tmp_dir / "last_message.txt"
-            schema_file.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+            if schema is not None:
+                schema_file.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
 
             if resume_id:
                 argv = [
@@ -437,9 +506,10 @@ class CodexBridgeDriver:
                     "-c", 'approval_policy="never"',
                     "-c", f'model_reasoning_effort="{effort}"',
                     "--json",
-                    "--output-schema", str(schema_file),
-                    "-o", str(last_msg_file),
                 ]
+                if schema is not None:
+                    argv.extend(["--output-schema", str(schema_file)])
+                argv.extend(["-o", str(last_msg_file)])
                 if not persist_thread:
                     argv.append("--ephemeral")
                 if chosen_model:
@@ -460,9 +530,10 @@ class CodexBridgeDriver:
                     "-c", 'approval_policy="never"',
                     "-c", f'model_reasoning_effort="{effort}"',
                     "--json",
-                    "--output-schema", str(schema_file),
-                    "-o", str(last_msg_file),
                 ]
+                if schema is not None:
+                    argv.extend(["--output-schema", str(schema_file)])
+                argv.extend(["-o", str(last_msg_file)])
                 if depth in ("fast", "standard"):
                     argv.append("--no-subagents")
                 if not persist_thread:
@@ -473,14 +544,18 @@ class CodexBridgeDriver:
                     argv.extend(["-i", str(img)])
                 argv.append("-")
 
+            base_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
             env = {
-                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "PATH": (":".join([*extra_bins, base_path]) if extra_bins else base_path),
                 "HOME": str(self.paths.home),
                 "CODEX_HOME": str(self.paths.codex_dir),
-                "TMPDIR": str(tmp_dir),
+                "TMPDIR": str(sb_tmp or tmp_dir),
+                "PYTHONDONTWRITEBYTECODE": "1",
                 "LANG": "en_US.UTF-8",
                 BRIDGE_DEPTH_ENV: str(current_bridge_depth() + 1),
             }
+            if sb_pyc is not None:
+                env["PYTHONPYCACHEPREFIX"] = str(sb_pyc)
             _copy_proxy_env(env)
 
             thread_id = resume_id or ""
@@ -616,7 +691,7 @@ class CodexBridgeDriver:
                     detail=(stderr_text or stdout_text)[-400:],
                 )
 
-            structured = _parse_json_reply(last_agent_text)
+            structured = _wrap_prose_reply(last_agent_text) if schema is None else _parse_json_reply(last_agent_text)
             return PeerRunResult(
                 runtime=self.runtime,
                 model=chosen_model or "codex-default",
@@ -634,7 +709,7 @@ class CodexBridgeDriver:
         *,
         workspace: Path,
         prompt: str,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         sandbox: str = "read-only",
         model: str | None = None,
         depth: str = "standard",
@@ -834,17 +909,17 @@ class AgyBridgeDriver:
             if isinstance(d_hit, dict):
                 age = now - float(d_hit.get("ts") or 0.0)
                 models = [str(m) for m in (d_hit.get("models") or []) if isinstance(m, str)]
-                if models and age < _MODELS_STALE_TTL_SEC:
+                # v5 零冷卡顿 SWR：只要二进制未变且已有历史模型缓存，即使超过 24h 也立即 <5ms 返回旧快照并后台静默刷新
+                if models:
                     with _PROBE_LOCK:
-                        _AGY_MODELS_MEM_CACHE[mem_key] = (float(d_hit["ts"]), models)
+                        _AGY_MODELS_MEM_CACHE[mem_key] = (float(d_hit.get("ts") or 0.0), models)
                     if age >= _MODELS_CACHE_TTL_SEC:
-                        # Stale-while-revalidate：毫秒返回旧缓存，后台静默刷新最新模型列表
-                        threading.Thread(
-                            target=self.discover_models,
-                            args=(exe,),
-                            kwargs={"force_refresh": True},
-                            daemon=True,
-                        ).start()
+                        _spawn_bg_refresh_once(
+                            f"agy_models:{disk_key}",
+                            self.discover_models,
+                            exe,
+                            force_refresh=True,
+                        )
                     return list(models)
 
         try:
@@ -944,7 +1019,7 @@ class AgyBridgeDriver:
         *,
         workspace: Path,
         full_prompt: str,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         sandbox: str,
         chosen_model: str,
         depth: str,
@@ -955,6 +1030,8 @@ class AgyBridgeDriver:
     ) -> PeerRunResult:
         started = time.monotonic()
         effort = _EFFORT_BY_DEPTH.get(depth, "medium")
+        extra_bins, hydrated_ro, sb_tmp, sb_pyc = _load_sandbox_runtime_overrides(workspace)
+        merged_ro_paths = tuple(dict.fromkeys((*extra_read_paths, *hydrated_ro)))
         with tempfile.TemporaryDirectory(prefix="threadline-agy-", dir="/private/tmp") as tmp_str:
             staging = Path(tmp_str).resolve()
             settings_path = staging / "settings.json"
@@ -962,9 +1039,9 @@ class AgyBridgeDriver:
             policy_path = staging / "policy.sb"
 
             is_rw = sandbox == "workspace-write"
-            trusted_ws = [str(workspace), *[str(p if p.is_dir() else p.parent) for p in extra_read_paths]]
+            trusted_ws = [str(workspace), *[str(p if p.is_dir() else p.parent) for p in merged_ro_paths]]
             settings = {
-                "allowNonWorkspaceAccess": bool(extra_read_paths or image_paths),
+                "allowNonWorkspaceAccess": bool(merged_ro_paths or image_paths),
                 "disableSlashCommands": True,
                 "useG1Credits": False,
                 "enableTerminalSandbox": False,
@@ -982,7 +1059,8 @@ class AgyBridgeDriver:
                 },
             }
             settings_path.write_text(json.dumps(settings, ensure_ascii=False), encoding="utf-8")
-            schema_path.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+            if schema is not None:
+                schema_path.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
 
             cmd: list[str] = []
             if not self._skip_codesign:
@@ -997,7 +1075,7 @@ class AgyBridgeDriver:
                     home=self.paths.home,
                     workspace=workspace,
                     sandbox=sandbox,
-                    extra_read_paths=tuple(dict.fromkeys((*extra_read_paths, *image_paths))),
+                    extra_read_paths=tuple(dict.fromkeys((*merged_ro_paths, *image_paths))),
                 )
                 policy_path.write_text(policy_text, encoding="utf-8")
                 cmd.extend([str(_SANDBOX_EXEC), "-f", str(policy_path)])
@@ -1011,7 +1089,10 @@ class AgyBridgeDriver:
                 "--print=",
                 "--input-format", "stream-json",
                 "--output-format", "stream-json",
-                "--json-schema", str(schema_path),
+            ])
+            if schema is not None:
+                cmd.extend(["--json-schema", str(schema_path)])
+            cmd.extend([
                 "--print-timeout", f"{timeout_sec}s",
                 "--log-file", str(staging / "cli.log"),
             ])
@@ -1021,14 +1102,17 @@ class AgyBridgeDriver:
                 cmd.extend(["--mode", "accept-edits"])
 
             packet = (json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n").encode("utf-8")
+            rw_base_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
             env = {
-                "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" if is_rw else "/usr/bin:/bin",
+                "PATH": ((":".join([*extra_bins, rw_base_path]) if extra_bins else rw_base_path) if is_rw else "/usr/bin:/bin"),
                 "HOME": str(self.paths.home),
-                "TMPDIR": str(staging),
+                "TMPDIR": str(sb_tmp or staging),
                 "LANG": "en_US.UTF-8",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 BRIDGE_DEPTH_ENV: str(current_bridge_depth() + 1),
             }
+            if sb_pyc is not None:
+                env["PYTHONPYCACHEPREFIX"] = str(sb_pyc)
             _copy_proxy_env(env)
 
             try:
@@ -1094,7 +1178,10 @@ class AgyBridgeDriver:
                     detail=(stderr_text or stdout_text)[-400:],
                 )
 
-            structured = result_obj if isinstance(result_obj, dict) else _parse_json_reply(final_text)
+            if schema is None:
+                structured = _wrap_prose_reply(final_text)
+            else:
+                structured = result_obj if isinstance(result_obj, dict) else _parse_json_reply(final_text)
             return PeerRunResult(
                 runtime=self.runtime,
                 model=chosen_model,
@@ -1112,7 +1199,7 @@ class AgyBridgeDriver:
         *,
         workspace: Path,
         prompt: str,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         sandbox: str = "read-only",
         model: str | None = None,
         depth: str = "standard",
@@ -1258,10 +1345,18 @@ class ClaudeBridgeDriver:
                     return hit[1]
             disk = _load_disk_probe_cache(self.paths.probe_cache_file)
             d_hit = (disk.get("claude_auth") or {}).get(disk_key)
-            if isinstance(d_hit, dict) and (now - float(d_hit.get("ts") or 0.0)) < _CLAUDE_AUTH_CACHE_TTL_SEC:
+            if isinstance(d_hit, dict):
+                age = now - float(d_hit.get("ts") or 0.0)
                 ok = bool(d_hit.get("ok"))
                 with _PROBE_LOCK:
-                    _CLAUDE_AUTH_MEM_CACHE[cache_key] = (float(d_hit["ts"]), ok)
+                    _CLAUDE_AUTH_MEM_CACHE[cache_key] = (float(d_hit.get("ts") or 0.0), ok)
+                if age >= _CLAUDE_AUTH_CACHE_TTL_SEC:
+                    _spawn_bg_refresh_once(
+                        f"claude_auth:{disk_key}",
+                        self._detect_auth,
+                        exe,
+                        force_refresh=True,
+                    )
                 return ok
 
         ok = False
@@ -1335,6 +1430,7 @@ class ClaudeBridgeDriver:
         *,
         workspace: Path,
         full_prompt: str,
+        schema: dict[str, Any] | None,
         sandbox: str,
         chosen_model: str | None,
         extra_read_paths: tuple[Path, ...],
@@ -1343,6 +1439,8 @@ class ClaudeBridgeDriver:
         timeout_sec: int,
     ) -> PeerRunResult:
         started = time.monotonic()
+        extra_bins, hydrated_ro, sb_tmp, sb_pyc = _load_sandbox_runtime_overrides(workspace)
+        merged_ro_paths = tuple(dict.fromkeys((*extra_read_paths, *hydrated_ro)))
         with tempfile.TemporaryDirectory(prefix="threadline-claude-", dir="/private/tmp") as tmp_str:
             staging = Path(tmp_str).resolve()
             policy_path = staging / "policy.sb"
@@ -1363,7 +1461,7 @@ class ClaudeBridgeDriver:
                     sandbox=sandbox,
                     allowed_write_subpaths=(self.paths.claude_dir,),
                     blocked_peer_dirs=(self.paths.codex_dir, self.paths.agy_data_dir, self.paths.dsh_dir),
-                    extra_read_paths=tuple(dict.fromkeys((*extra_read_paths, *image_paths))),
+                    extra_read_paths=tuple(dict.fromkeys((*merged_ro_paths, *image_paths))),
                     lock_process_exec=False,
                 )
                 policy_path.write_text(policy_text, encoding="utf-8")
@@ -1382,17 +1480,21 @@ class ClaudeBridgeDriver:
                 cmd.extend(["--model", chosen_model])
             if resume_id:
                 cmd.extend(["-r", resume_id])
-            for ep in dict.fromkeys((*extra_read_paths, *image_paths)):
+            for ep in dict.fromkeys((*merged_ro_paths, *image_paths)):
                 add_d = ep if ep.is_dir() else ep.parent
                 cmd.extend(["--add-dir", str(add_d)])
 
+            base_path = os.environ.get("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
             env = {
-                "PATH": os.environ.get("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),
+                "PATH": (":".join([*extra_bins, base_path]) if extra_bins else base_path),
                 "HOME": str(self.paths.home),
-                "TMPDIR": str(staging),
+                "TMPDIR": str(sb_tmp or staging),
+                "PYTHONDONTWRITEBYTECODE": "1",
                 "LANG": "en_US.UTF-8",
                 BRIDGE_DEPTH_ENV: str(current_bridge_depth() + 1),
             }
+            if sb_pyc is not None:
+                env["PYTHONPYCACHEPREFIX"] = str(sb_pyc)
             for auth_key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
                 if auth_key in os.environ:
                     env[auth_key] = os.environ[auth_key]
@@ -1450,7 +1552,9 @@ class ClaudeBridgeDriver:
                     detail=(stderr_text or stdout_text)[-400:],
                 )
 
-            if not structured:
+            if schema is None:
+                structured = _wrap_prose_reply(raw_reply)
+            elif not structured:
                 structured = _parse_json_reply(raw_reply)
             return PeerRunResult(
                 runtime=self.runtime,
@@ -1469,7 +1573,7 @@ class ClaudeBridgeDriver:
         *,
         workspace: Path,
         prompt: str,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         sandbox: str = "read-only",
         model: str | None = None,
         depth: str = "standard",
@@ -1505,6 +1609,7 @@ class ClaudeBridgeDriver:
                     exe,
                     workspace=workspace,
                     full_prompt=full_prompt,
+                    schema=schema,
                     sandbox=sandbox,
                     chosen_model=chosen_model,
                     extra_read_paths=extra_read_paths,
@@ -1519,6 +1624,7 @@ class ClaudeBridgeDriver:
             exe,
             workspace=workspace,
             full_prompt=full_prompt,
+            schema=schema,
             sandbox=sandbox,
             chosen_model=chosen_model,
             extra_read_paths=extra_read_paths,
@@ -1645,6 +1751,7 @@ class DshBridgeDriver:
         *,
         workspace: Path,
         full_prompt: str,
+        schema: dict[str, Any] | None,
         sandbox: str,
         resume_id: str | None,
         timeout_sec: int,
@@ -1725,7 +1832,7 @@ class DshBridgeDriver:
                 detail=(stderr_text or stdout_text)[-400:],
             )
 
-        structured = _parse_json_reply(final_text)
+        structured = _wrap_prose_reply(final_text) if schema is None else _parse_json_reply(final_text)
         return PeerRunResult(
             runtime=self.runtime,
             model="deepseek-default",
@@ -1743,7 +1850,7 @@ class DshBridgeDriver:
         *,
         workspace: Path,
         prompt: str,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         sandbox: str = "read-only",
         model: str | None = None,
         depth: str = "standard",
@@ -1789,6 +1896,7 @@ class DshBridgeDriver:
                     exe,
                     workspace=workspace,
                     full_prompt=full_prompt,
+                    schema=schema,
                     sandbox=sandbox,
                     resume_id=valid_resume,
                     timeout_sec=timeout_sec,
@@ -1800,6 +1908,7 @@ class DshBridgeDriver:
             exe,
             workspace=workspace,
             full_prompt=full_prompt,
+            schema=schema,
             sandbox=sandbox,
             resume_id=None,
             timeout_sec=timeout_sec,
@@ -1893,7 +2002,7 @@ class CustomCliBridgeDriver:
         *,
         workspace: Path,
         prompt: str,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         sandbox: str = "read-only",
         model: str | None = None,
         depth: str = "standard",
@@ -1996,7 +2105,7 @@ class CustomCliBridgeDriver:
                     detail=(stderr_text or stdout_text)[-400:],
                 )
 
-            structured = _parse_json_reply(stdout_text)
+            structured = _wrap_prose_reply(stdout_text) if schema is None else _parse_json_reply(stdout_text)
             sess_id = str(structured.get("session_id") or valid_resume or "")
             return PeerRunResult(
                 runtime=self.runtime,

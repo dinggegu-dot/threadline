@@ -12,7 +12,7 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-EXPECTED_V4_TOOLS = {
+EXPECTED_V5_TOOLS = {
     "bridge_status",
     "peer_sync_context",
     "peer_audit",
@@ -25,6 +25,10 @@ EXPECTED_V4_TOOLS = {
     "peer_link_workspaces",
     "peer_search_history",
     "peer_jobs",
+    "peer_delegate",
+    "peer_iterate",
+    "peer_apply",
+    "peer_elevate",
 }
 
 
@@ -91,6 +95,7 @@ class McpProtocolTest(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "peer_link_workspaces", "arguments": {"workspace": str(ws), "action": "alias", "alias": "myproj"}}},
                     {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "peer_pin_memory", "arguments": {"workspace": "myproj", "action": "list"}}},
                     {"jsonrpc": "2.0", "id": 14, "method": "ping"},
+                    {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "peer_apply", "arguments": {"workspace": "myproj", "action": "list"}}},
                 ],
                 runtime="antigravity",
                 state_dir=root / "state",
@@ -99,22 +104,26 @@ class McpProtocolTest(unittest.TestCase):
             by_id = {r["id"]: r for r in replies}
             self.assertEqual(by_id[1]["error"]["code"], -32002)
             self.assertEqual(by_id[2]["result"]["serverInfo"]["name"], "threadline")
-            self.assertEqual(by_id[2]["result"]["serverInfo"]["version"], "4.0.0")
+            self.assertEqual(by_id[2]["result"]["serverInfo"]["version"], "5.1.0")
             self.assertEqual(by_id[3]["result"], {})
-            tools_map = {t["name"]: t for t in by_id[4]["result"]["tools"]}
-            self.assertEqual(set(tools_map.keys()), EXPECTED_V4_TOOLS)
+            tools_list = by_id[4]["result"]["tools"]
+            # 验证 16 项工具 Schema 总序列化字节数严格控制在 15KB 以内（较 v5.0 >21KB 瘦身超过 30%，显著减轻宿主上下文负载）
+            schema_bytes = len(json.dumps(tools_list, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            self.assertLess(schema_bytes, 15000, f"MCP tools schema too heavy: {schema_bytes} bytes")
+            tools_map = {t["name"]: t for t in tools_list}
+            self.assertEqual(set(tools_map.keys()), EXPECTED_V5_TOOLS)
 
-            for open_tool in ("peer_audit", "peer_optimize", "peer_reply", "peer_panel", "peer_try_in_worktree"):
+            for open_tool in ("peer_audit", "peer_optimize", "peer_reply", "peer_panel", "peer_try_in_worktree", "peer_delegate", "peer_iterate", "peer_elevate"):
                 self.assertTrue(tools_map[open_tool]["annotations"]["openWorldHint"], open_tool)
-            for local_tool in ("bridge_status", "peer_sync_context", "peer_pin_memory", "peer_send_message", "peer_link_workspaces", "peer_search_history", "peer_jobs"):
+            for local_tool in ("bridge_status", "peer_sync_context", "peer_pin_memory", "peer_send_message", "peer_link_workspaces", "peer_search_history", "peer_jobs", "peer_apply"):
                 self.assertFalse(tools_map[local_tool]["annotations"]["openWorldHint"], local_tool)
 
             for ro_tool in ("bridge_status", "peer_audit", "peer_optimize", "peer_reply", "peer_panel", "peer_search_history", "peer_jobs"):
                 self.assertTrue(tools_map[ro_tool]["annotations"]["readOnlyHint"], ro_tool)
-            for mut_tool in ("peer_sync_context", "peer_try_in_worktree", "peer_pin_memory", "peer_send_message", "peer_link_workspaces"):
+            for mut_tool in ("peer_sync_context", "peer_try_in_worktree", "peer_pin_memory", "peer_send_message", "peer_link_workspaces", "peer_delegate", "peer_iterate", "peer_apply", "peer_elevate"):
                 self.assertFalse(tools_map[mut_tool]["annotations"]["readOnlyHint"], mut_tool)
 
-            # 自动校验 README.md 速查表中的 12 项工具名、readOnlyHint 与 openWorldHint 100% 与代码一致
+            # 自动校验 README.md 速查表中的 16 项工具名、readOnlyHint 与 openWorldHint 100% 与代码一致
             readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
             for tname, tspec in tools_map.items():
                 ro_str = "true" if tspec["annotations"]["readOnlyHint"] else "false"
@@ -144,6 +153,10 @@ class McpProtocolTest(unittest.TestCase):
             alias_pins = json.loads(by_id[13]["result"]["content"][0]["text"])
             self.assertEqual(alias_pins["total_active_pins"], 1)
             self.assertEqual(by_id[14]["result"], {})
+            self.assertFalse(by_id[15]["result"]["isError"])
+            apply_list = json.loads(by_id[15]["result"]["content"][0]["text"])
+            self.assertEqual(apply_list["action"], "list")
+            self.assertEqual(apply_list["tasks"], [])
 
             # 验证 Claude Code 视角同步刚才的置顶共识、广播信箱与关联目录
             cl_replies = self._exchange(

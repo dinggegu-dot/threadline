@@ -563,7 +563,16 @@ def create_isolated_worktree(
                     continue
                 rel = os.fsdecode(raw)
                 rel_p = Path(rel)
-                if rel_p.is_absolute() or ".." in rel_p.parts or "__pycache__" in rel_p.parts or rel.endswith(".pyc"):
+                if (
+                    rel_p.is_absolute()
+                    or ".." in rel_p.parts
+                    or rel.endswith(".pyc")
+                    or any(
+                        part in ("__pycache__", "node_modules", "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache")
+                        or part.startswith(".venv")
+                        for part in rel_p.parts
+                    )
+                ):
                     continue
                 src = repo_root / rel_p
                 try:
