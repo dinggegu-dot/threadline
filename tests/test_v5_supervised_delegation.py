@@ -30,6 +30,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def _init_git_repo(repo: Path) -> None:
     repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    # 预览测试会逐文件比较此仓库，基线提交的维护不能与快照并发。
+    subprocess.run(["git", "config", "--local", "maintenance.autoDetach", "false"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "v5@example.com"], cwd=str(repo), check=True)
     subprocess.run(["git", "config", "user.name", "V5"], cwd=str(repo), check=True)
     (repo / "AGENTS.md").write_text("# 项目红线\n- 所有落盘函数必须保持 0600 权限。\n", encoding="utf-8")
