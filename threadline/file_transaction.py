@@ -11,6 +11,7 @@ import stat
 import uuid
 from typing import Callable
 
+from . import atomic_publish
 from .file_metadata import check_file_metadata, open_directory, open_regular_fd
 
 
@@ -64,7 +65,8 @@ def storage_lock(directory: Path):
         os.close(fd)
 
 
-def _validate_destination(parent: int, dst: Path, expected: str | None, mode: int | None) -> None:
+def _validate_destination(parent: int, dst: Path, expected: str | None,
+                          mode: int | None) -> os.stat_result | None:
     try:
         fd = open_regular_fd(parent, dst.name)
     except FileNotFoundError:
@@ -83,6 +85,7 @@ def _validate_destination(parent: int, dst: Path, expected: str | None, mode: in
             raise ValueError(f"落盘前文件已变化：{dst}")
         if mode is not None and stat.S_IMODE(checked.st_mode) != mode:
             raise ValueError(f"落盘前文件权限已变化：{dst}")
+        return checked
 
 
 def _recheck_parent(parent: int, dst: Path) -> None:
@@ -90,6 +93,85 @@ def _recheck_parent(parent: int, dst: Path) -> None:
         original, resolved = os.fstat(parent), os.fstat(current)
         if (original.st_dev, original.st_ino) != (resolved.st_dev, resolved.st_ino):
             raise ValueError(f"落盘前目标目录已变化：{dst.parent}")
+
+
+def _inode(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _verified_move(parent: int, path: Path, digest: str, mode: int | None,
+                   before: os.stat_result) -> os.stat_result:
+    actual = _validate_destination(parent, path, digest, mode)
+    # 原子移动可改变 ctime。仍须为同一 inode，且内容、权限与 mtime 匹配。
+    if _inode(actual) != _inode(before) or actual.st_mtime_ns != before.st_mtime_ns:
+        raise ValueError(f"文件在实际发布时已变化：{path}")
+    return actual
+
+
+def _remove_verified(parent: int, name: str, verified: os.stat_result) -> None:
+    current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if _inode(current) != _inode(verified) or current.st_ctime_ns != verified.st_ctime_ns:
+        raise ValueError("待清理目录项已变化")
+    os.unlink(name, dir_fd=parent)
+
+
+def _unresolved_move(parent: int, dst: Path, displaced: Path) -> RecoveryRequired:
+    directory = atomic_publish.directory_path(parent, dst.parent)
+    return RecoveryRequired(
+        f"目标再次变化，保留相关目录项供人工检查：{directory / dst.name}、{directory / displaced.name}"
+    )
+
+
+def _finish_exchange(parent: int, dst: Path, displaced: Path,
+                     before: os.stat_result, outgoing: os.stat_result,
+                     expected: str, expected_mode: int | None, incoming: str, mode: int) -> None:
+    try:
+        old = _verified_move(parent, displaced, expected, expected_mode, before)
+        _verified_move(parent, dst, incoming, mode, outgoing)
+        _recheck_parent(parent, dst)
+        _remove_verified(parent, displaced.name, old)
+    except BaseException as exc:
+        # 如果目标也在交换后发生变化，保存两边。不能用补偿覆盖后来的编辑。
+        try:
+            _recheck_parent(parent, dst)
+            _verified_move(parent, dst, incoming, mode, outgoing)
+            atomic_publish.exchange(parent, displaced.name, dst.name)
+            staged = _verified_move(parent, displaced, incoming, mode, outgoing)
+            _remove_verified(parent, displaced.name, staged)
+        except (OSError, ValueError) as restore:
+            raise _unresolved_move(parent, dst, displaced) from restore
+        if not isinstance(exc, (OSError, ValueError)):
+            raise
+        raise ValueError(f"落盘时发现并发改动，已保留原路径上的较新版本：{dst}") from exc
+
+
+def _delete_existing(parent: int, dst: Path, expected: str, mode: int | None) -> None:
+    _recheck_parent(parent, dst)
+    before = _validate_destination(parent, dst, expected, mode)
+    displaced = dst.with_name(".tl-write-" + uuid.uuid4().hex)
+    moved = False
+    try:
+        atomic_publish.move_exclusive(parent, dst.name, displaced.name)
+        moved = True
+        old = _verified_move(parent, displaced, expected, mode, before)
+        _validate_destination(parent, dst, None, None)
+        _recheck_parent(parent, dst)
+        _remove_verified(parent, displaced.name, old)
+    except BaseException as exc:
+        try:
+            os.stat(displaced.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            if moved:
+                raise _unresolved_move(parent, dst, displaced) from exc
+            raise exc
+        try:
+            _recheck_parent(parent, dst)
+            atomic_publish.move_exclusive(parent, displaced.name, dst.name)
+        except (OSError, ValueError) as restore:
+            raise _unresolved_move(parent, dst, displaced) from restore
+        if not isinstance(exc, (OSError, ValueError)):
+            raise
+        raise ValueError(f"删除时发现并发改动，已保留原路径上的较新版本：{dst}") from exc
 
 
 def replace_file(dst: Path, src: Path | None, mode: int, expected: str | None,
@@ -100,14 +182,14 @@ def replace_file(dst: Path, src: Path | None, mode: int, expected: str | None,
         return
     with open_directory(dst.parent) as parent:
         if src is None:
-            _recheck_parent(parent, dst)
-            _validate_destination(parent, dst, expected, expected_mode)
-            os.unlink(dst.name, dir_fd=parent)
+            _delete_existing(parent, dst, expected, expected_mode)
             return
 
         name = ".tl-write-" + uuid.uuid4().hex
         fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
         staged = True
+        initial_inode = _inode(os.fstat(fd))
+        outgoing = None
         try:
             with os.fdopen(fd, "w+b") as out, open_directory(src.parent) as source_parent:
                 # 保密检查在任何源字节写入前执行。
@@ -125,7 +207,7 @@ def replace_file(dst: Path, src: Path | None, mode: int, expected: str | None,
                 if _stream_hash(out) != incoming:
                     raise ValueError(f"落盘前文件已变化：{dst}")
                 _recheck_parent(parent, dst)
-                _validate_destination(parent, dst, expected, expected_mode)
+                before = _validate_destination(parent, dst, expected, expected_mode)
                 staged_info = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 if (outgoing.st_dev, outgoing.st_ino, outgoing.st_ctime_ns) != (
                     staged_info.st_dev, staged_info.st_ino, staged_info.st_ctime_ns
@@ -144,11 +226,17 @@ def replace_file(dst: Path, src: Path | None, mode: int, expected: str | None,
                     except OSError as exc:
                         raise RecoveryRequired(f"文件已发布，但暂存项需人工检查：{dst.parent / name}") from exc
                 else:
-                    os.replace(name, dst.name, src_dir_fd=parent, dst_dir_fd=parent)
+                    atomic_publish.exchange(parent, name, dst.name)
                     staged = False
+                    _finish_exchange(parent, dst, dst.with_name(name), before, outgoing,
+                                     expected, expected_mode, incoming, mode & 0o777)
         finally:
             if staged:
                 try:
+                    named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if (_inode(named) != initial_inode
+                            or outgoing is not None and named.st_ctime_ns != outgoing.st_ctime_ns):
+                        raise _unresolved_move(parent, dst, dst.with_name(name))
                     os.unlink(name, dir_fd=parent)
                 except FileNotFoundError:
                     pass
@@ -165,10 +253,22 @@ def commit_files(root: Path, files: dict, originals: Path, expected: dict, befor
     saved = {}
     created = []
     completed = []
-    for rel in files:
+    volumes: set[int] = set()
+    checked_directories: set[Path] = set()
+    for rel, (incoming, _, _) in files.items():
         dst = checked_path(root, rel)
         if file_hash(dst) != expected[rel]:
             raise ValueError(f"文件在操作期间已变化：{rel}")
+        # 回滚新增文件也需要排他移动。即使其父目录尚未建立也先检查所属卷。
+        if incoming is not None or expected[rel] is not None:
+            directory = next(parent for parent in dst.parents if parent.exists())
+            if directory not in checked_directories:
+                with open_directory(directory) as parent:
+                    device = os.fstat(parent).st_dev
+                    if device not in volumes:
+                        atomic_publish.verify_volume(parent, directory)
+                        volumes.add(device)
+                checked_directories.add(directory)
         if expected[rel] is None:
             saved[rel] = (None, 0, None)
             continue
@@ -203,18 +303,20 @@ def commit_files(root: Path, files: dict, originals: Path, expected: dict, befor
         if after_write:
             after_write()
         return created
-    except BaseException:
+    except BaseException as exc:
         failures = []
         for rel in reversed(completed):
             try:
                 src, mode, digest = saved[rel]
                 replace_file(checked_path(root, rel), src, mode, files[rel][2], digest,
                              expected_mode=files[rel][1] & 0o777)
-            except Exception:
-                failures.append(rel)
+            except Exception as recovery_error:
+                detail = f"{rel}（{recovery_error}）" if isinstance(recovery_error, RecoveryRequired) else rel
+                failures.append(detail)
         remove_empty_dirs(root, created)
         if failures:
-            raise RecoveryRequired(f"部分文件需人工恢复 {failures}，原件位于 {originals}")
+            prior = f"。{exc}" if isinstance(exc, RecoveryRequired) else ""
+            raise RecoveryRequired(f"部分文件需人工恢复 {failures}，原件位于 {originals}{prior}") from exc
         raise
 
 
