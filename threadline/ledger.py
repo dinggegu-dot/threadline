@@ -30,6 +30,12 @@ GLOBAL_PROJECT_KEY = "__global__"
 VALID_PIN_CATEGORIES = ("constraint", "decision", "milestone", "note")
 VALID_SCOPES = ("project", "global")
 
+# 部分索引与查询使用同一条件，工单元数据查询无需读取大段模型响应。
+_DELEGATION_SQL = "kind IN ('delegate', 'iterate', 'try_worktree', 'elevate') AND worktree_path != ''"
+_DELEGATION_ORDER = "created_at DESC, round_index DESC, id DESC"
+_DELEGATION_COLUMNS = "id, workspace, project_key, worktree_path, status, task_slug, round_index, undo_bundle_path"
+_CLOSED_DELEGATION_STATUSES = {"applied", "discarded", "undone"}
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS exchanges (
     id TEXT PRIMARY KEY,
@@ -292,6 +298,16 @@ class BridgeLedger:
 
             conn.execute("CREATE INDEX IF NOT EXISTS idx_exchanges_proj_time ON exchanges(project_key, created_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_exchanges_proj_slug ON exchanges(project_key, task_slug, created_at DESC)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_delegation_time ON exchanges("
+                f"project_key, {_DELEGATION_ORDER}, worktree_path, workspace, status, task_slug, undo_bundle_path)"
+                f" WHERE {_DELEGATION_SQL}"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_delegation_path ON exchanges("
+                f"project_key, worktree_path, {_DELEGATION_ORDER}, workspace, status, undo_bundle_path)"
+                f" WHERE {_DELEGATION_SQL}"
+            )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pins_proj_active ON project_pins(project_key, active, created_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pins_proj_slug ON project_pins(project_key, slug, active)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_proj_time ON inbox_messages(project_key, created_at DESC)")
@@ -468,13 +484,32 @@ class BridgeLedger:
         }
 
     def active_sandbox_paths(self) -> set[str]:
-        """存储回收与多项目共用 worktrees 目录使用相同范围。"""
+        """共享 worktrees 目录保护所有项目的活跃链头。"""
         conn = self._connect()
         try:
-            return {str(r[0]) for r in conn.execute(
-                "SELECT DISTINCT worktree_path FROM exchanges WHERE worktree_path != '' "
-                "AND status NOT IN ('applied', 'discarded', 'undone')"
-            )}
+            rows = conn.execute(
+                "SELECT project_key, worktree_path, status, workspace FROM exchanges INDEXED BY idx_delegation_path "
+                f"WHERE {_DELEGATION_SQL} ORDER BY project_key, worktree_path, {_DELEGATION_ORDER}"
+            )
+            active_paths: set[str] = set()
+            previous = None
+            workspace_projects: dict[str, str] = {}
+            seen_projects: set[str] = set()
+            for row in rows:
+                key = (row["project_key"], row["worktree_path"])
+                if key != previous:
+                    seen_projects.clear()
+                    previous = key
+                # 历史项目键可能失准。未授权的异项目行不能让 GC 把仍在用的沙箱视作已结单。
+                raw_workspace = row["workspace"]
+                if raw_workspace not in workspace_projects:
+                    workspace_projects[raw_workspace] = _safe_project_key(raw_workspace) if raw_workspace else ""
+                project = workspace_projects[raw_workspace]
+                if project not in seen_projects:
+                    seen_projects.add(project)
+                    if row["status"] not in _CLOSED_DELEGATION_STATUSES:
+                        active_paths.add(row["worktree_path"])
+            return active_paths
         finally:
             conn.close()
 
@@ -492,7 +527,7 @@ class BridgeLedger:
             if task_slug and project_key:
                 conn.execute(
                     "UPDATE exchanges SET status = ? WHERE project_key = ? AND task_slug = ? "
-                    "AND worktree_path = (SELECT worktree_path FROM exchanges WHERE id = ?) "
+                    f"AND {_DELEGATION_SQL} AND worktree_path = (SELECT worktree_path FROM exchanges WHERE id = ?) "
                     "AND status NOT IN ('applied', 'discarded', 'undone')",
                     (status, project_key, task_slug, exchange_id),
                 )
@@ -596,35 +631,65 @@ class BridgeLedger:
         )
         return items[0] if items else None
 
+    @staticmethod
+    def _delegation_head_rows(
+        conn: sqlite3.Connection,
+        project_keys: list[str],
+        is_authorized: Callable[[str], bool],
+    ) -> Iterable[sqlite3.Row]:
+        placeholders = ",".join("?" for _ in project_keys)
+        rows = conn.execute(
+            f"SELECT {_DELEGATION_COLUMNS} FROM exchanges INDEXED BY idx_delegation_time "
+            f"WHERE {_DELEGATION_SQL} AND project_key IN ({placeholders}) ORDER BY {_DELEGATION_ORDER}",
+            project_keys,
+        )
+        seen: set[tuple[str, str]] = set()
+        for row in rows:
+            key = (row["project_key"], row["worktree_path"])
+            if key not in seen and row["workspace"] and is_authorized(row["workspace"]):
+                seen.add(key)
+                yield row
+
+    def _load_delegation(self, conn: sqlite3.Connection, exchange_id: str) -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM exchanges WHERE id = ?", (exchange_id,)).fetchone()
+        return self._row_to_dict(row)
+
     def list_delegation_heads(
         self,
         workspace: Path,
         *,
         linked_workspaces: Iterable[Path] = (),
         include_closed: bool = False,
-        limit: int = 20,
+        limit: int | None = 20,
+        active_first: bool = False,
     ) -> list[dict[str, Any]]:
-        """按实际隔离路径聚合轮次，允许已结单的短名称被安全复用。"""
-        raw_items = self.recent_for_workspace(
-            workspace,
-            linked_workspaces=linked_workspaces,
-            limit=max(limit * 4, 60),
-            kinds=("delegate", "iterate", "try_worktree", "elevate"),
-        )
-        heads: list[dict[str, Any]] = []
-        seen_keys = set()
-        closed_statuses = {"applied", "discarded", "undone"}
-        for item in raw_items:
-            key = (item["project_key"], item.get("worktree_path") or item["id"])
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            if not include_closed and item.get("status") in closed_statuses:
-                continue
-            heads.append(item)
-            if len(heads) >= limit:
-                break
-        return heads
+        """按项目及沙箱路径取链头。limit=None 遍历全部符合条件的工单。"""
+        if limit is not None and limit <= 0:
+            return []
+        group = self._workspace_group(workspace, linked_workspaces)
+        project_keys = _group_project_keys(group)
+        is_authorized = _make_group_authorizer(group)
+        conn = self._connect()
+        try:
+            # 工单筛选和内容读取共享同一快照，避免混入本次读取期间的新状态。
+            conn.execute("BEGIN")
+            selected: list[str] = []
+            closed: list[str] = []
+            for row in self._delegation_head_rows(conn, project_keys, is_authorized):
+                if row["status"] in _CLOSED_DELEGATION_STATUSES:
+                    if not include_closed:
+                        continue
+                    if active_first:
+                        if limit is None or len(closed) < limit:
+                            closed.append(row["id"])
+                        continue
+                selected.append(row["id"])
+                if limit is not None and len(selected) == limit:
+                    break
+            selected.extend(closed if limit is None else closed[:limit - len(selected)])
+            return [self._load_delegation(conn, exchange_id) for exchange_id in selected]
+        finally:
+            conn.close()
 
     def resolve_delegation_head(
         self,
@@ -634,57 +699,75 @@ class BridgeLedger:
         linked_workspaces: Iterable[Path] = (),
         target_state: str = "active",
     ) -> dict[str, Any]:
-        """按 task_slug / exchange_id / 'latest' 精准定位工单最新链头；并发存在 >=2 张活跃工单时拒绝含糊 latest。"""
+        """按名称、轮次 ID 或 latest 定位链头，活跃工单存在歧义时要求显式选择。"""
         ident = str(identifier or "latest").strip()
-        heads = self.list_delegation_heads(
-            workspace,
-            linked_workspaces=linked_workspaces,
-            include_closed=(target_state != "active"),
-            limit=40,
-        )
-        if target_state == "applied":
-            candidates = [h for h in heads if h.get("status") == "applied" and h.get("undo_bundle_path")
-                          and (Path(h["undo_bundle_path"]) / "manifest.json").is_file()]
-        else:
-            candidates = [h for h in heads if h.get("status") not in ("applied", "discarded", "undone")]
+        latest = not ident or ident.lower() == "latest"
+        applied = target_state == "applied"
+        group = self._workspace_group(workspace, linked_workspaces)
+        project_keys = _group_project_keys(group)
+        is_authorized = _make_group_authorizer(group)
 
-        if not ident or ident.lower() == "latest":
-            if not candidates:
-                msg = (
-                    "当前项目组没有可供撤回（undo）的已合入工单"
-                    if target_state == "applied" else
-                    "当前项目组没有待处理的活跃隔离施工单（请先调用 peer_delegate）"
+        def eligible(row: sqlite3.Row) -> bool:
+            if applied:
+                bundle = row["undo_bundle_path"]
+                return row["status"] == "applied" and bool(bundle) and (Path(bundle) / "manifest.json").is_file()
+            return row["status"] not in _CLOSED_DELEGATION_STATUSES
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            if re.fullmatch(r"ex-[0-9a-f]{12}", ident):
+                exact = conn.execute(
+                    "SELECT project_key, workspace, worktree_path FROM exchanges "
+                    f"WHERE id = ? AND {_DELEGATION_SQL}",
+                    (ident,),
+                ).fetchone()
+                if (exact is None or exact["project_key"] not in project_keys
+                        or not exact["workspace"] or not is_authorized(exact["workspace"])):
+                    raise ValueError(f"未找到本项目组的工单：{ident}")
+                rows = conn.execute(
+                    "SELECT id, workspace, status, undo_bundle_path FROM exchanges INDEXED BY idx_delegation_path "
+                    f"WHERE {_DELEGATION_SQL} AND project_key = ? AND worktree_path = ? ORDER BY {_DELEGATION_ORDER}",
+                    (exact["project_key"], exact["worktree_path"]),
                 )
-                raise ValueError(msg)
-            if target_state == "active" and len(candidates) >= 2:
+                for row in rows:
+                    if row["workspace"] and is_authorized(row["workspace"]):
+                        if eligible(row):
+                            return self._load_delegation(conn, row["id"])
+                        break
+                raise ValueError(f"该工单不可执行当前操作：{ident}")
+
+            matches = []
+            count = 0
+            for row in self._delegation_head_rows(conn, project_keys, is_authorized):
+                if (not latest and row["task_slug"].lower() != ident.lower()) or not eligible(row):
+                    continue
+                if latest and applied:
+                    return self._load_delegation(conn, row["id"])
+                count += 1
+                if not latest and count > 1:
+                    raise ValueError(f"存在同名工单 {ident!r}，请传入明确的 exchange_id")
+                if count <= 8:
+                    matches.append(row)
+
+            if count == 1:
+                return self._load_delegation(conn, matches[0]["id"])
+            if count > 1:
                 desc = "；".join(
-                    f"{c.get('task_slug') or c['id']} (status={c['status']}, round={c['round_index']})"
-                    for c in candidates[:8]
+                    f"{row['task_slug'] or row['id']}（ID={row['id']}, status={row['status']}, round={row['round_index']}）"
+                    for row in matches
                 )
                 raise ValueError(
-                    f"当前项目组同时存在 {len(candidates)} 张活跃隔离施工单，为防止串单已拦截含糊 'latest'。"
-                    f"请显式指定 task_slug：{desc}"
+                    f"当前项目组同时存在 {count} 张活跃隔离施工单，为防止串单已拦截含糊 'latest'。"
+                    f"请显式指定 task_slug 或 exchange_id：{desc}"
                 )
-            return candidates[0]
-
-        if re.fullmatch(r"ex-[0-9a-f]{12}", ident):
-            exact = self.get(ident)
-            if exact is None or not self.workspace_in_group(exact["workspace"], workspace, linked_workspaces=linked_workspaces):
-                raise ValueError(f"未找到本项目组的工单：{ident}")
-            for head in candidates:
-                if head["id"] == exact["id"] or (
-                    exact["worktree_path"] and exact["worktree_path"] == head["worktree_path"]
-                    and exact["project_key"] == head["project_key"]
-                ):
-                    return head
-            raise ValueError(f"该工单不可执行当前操作：{ident}")
-
-        matches = [h for h in candidates if (h.get("task_slug") or "").lower() == ident.lower()]
-        if len(matches) > 1:
-            raise ValueError(f"存在同名工单 {ident!r}，请传入明确的 exchange_id")
-        if matches:
-            return matches[0]
-        raise ValueError(f"当前项目组没有可执行此操作的工单：{ident!r}")
+            if not latest:
+                raise ValueError(f"当前项目组没有可执行此操作的工单：{ident!r}")
+            if applied:
+                raise ValueError("当前项目组没有可供撤回（undo）的已合入工单")
+            raise ValueError("当前项目组没有待处理的活跃隔离施工单（请先调用 peer_delegate）")
+        finally:
+            conn.close()
 
     def get(self, exchange_id: str) -> dict[str, Any] | None:
         conn = self._connect()
