@@ -36,6 +36,8 @@ def sample() -> None:
         subprocess.run(["git", *args], cwd=repo, capture_output=True, check=True)
 
     git("init", "-q")
+    # 两版都在快照和计时前完成临时仓的维护，不排除任何锁文件。
+    git("config", "--local", "maintenance.autoDetach", "false")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
     for i in range(100):

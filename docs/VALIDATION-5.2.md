@@ -55,6 +55,12 @@ python3 -B scripts/bench_git.py --baseline-ref ad47089
 
 两轮计数在每次取样中都相同。曾试过让副本借用原仓对象，暂存时仍会改变原仓已有对象的修改时间。现在副本只从本机取一个基线提交，在自己的对象库保存未提交内容。代价是这个样本每单多用约 91 至 112 ms，另需存放基线对象。副本不含更早历史、远端或标签。大仓库耗时和空间未测。
 
+### 主干复验中的 Git 维护竞态
+
+[首次主干检查](https://github.com/dinggegu-dot/threadline/actions/runs/52529651107/job/162519519176)使用 Git 2.56.1。`test_standalone_repository_is_not_a_disposable_checkout` 首次快照包含 `.git/objects/maintenance.lock`，再次核对时锁已消失。测试里的初始提交可以启动后台维护。现在仅在需要比较完整快照的临时仓中设置 [`maintenance.autoDetach=false`](https://git-scm.com/docs/git-config)，使维护在提交返回前完成。快照仍检查锁、索引和全部对象。产品代码及用户的 Git 配置不变。
+
+在 Apple Git 2.54.0 上，另用临时 HOME 开启 `maintenance.loose-objects.enabled`，设 `maintenance.loose-objects.auto=-1`，每个测试仓多提交一个 512 KiB 合成二进制文件。首次快照后尝试清理这个不属于 Threadline 的仓库，确认被拒，再在 100 ms 后核对文件。修复前 15 次都观察到对象库变化，修复后 15 次均完成打包且快照一致。这个负载复现的是后台写入，具体文件未必与 CI 同名。延迟只用于复现实验，正式测试没有等待计时器、重试或过滤锁文件。重新运行上面的 7 轮 Git 基准，原送审版仍为 13、6，当前版仍为 0、0。
+
 ## 早期送审记录与负载对照
 
 5.1 原始全量回归 71 项通过。5.2 在提交 `acc0b9b` 的干净副本上，用 Python 3.9.6、3.11.16、3.12.14 分别通过 200 项全量离线回归。三次运行耗时分别为 38.810、34.914、34.742 秒。已处在外层沙箱时，系统可能拒绝再次启用 Seatbelt。实测受限环境下 `doctor` 返回非零并指明隔离受阻，普通终端 4 项检查全部通过。测试没有通过放宽隔离来绕过此限制。

@@ -21,6 +21,8 @@ from threadline.git_truth import (
 def _init_git_repo(repo: Path) -> None:
     repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    # 快照也核对 .git/objects。等临时仓自己的维护完成，避免把锁的消失误判为试改写入。
+    subprocess.run(["git", "config", "--local", "maintenance.autoDetach", "false"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
     (repo / "app.py").write_text("print('v1')\n", encoding="utf-8")
