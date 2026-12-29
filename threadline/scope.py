@@ -25,7 +25,9 @@ def scope_entries(values: list[str] | None) -> list[str]:
 def task_contract(head: dict) -> dict:
     """损坏的旧记录仍可列出和丢弃，不能按无限制工单继续执行。"""
     spec = head.get("spec")
-    for key in ("touch_files", "forbidden_files", "verify_cmds", "verbatim_locks"):
+    for key in ("touch_files", "forbidden_files", "verify_cmds", "verbatim_locks", "cooperative_files"):
+        if key == "cooperative_files" and isinstance(spec, dict) and key not in spec:
+            continue
         if key == "verbatim_locks" and head.get("kind") == "elevate":
             continue
         values = spec.get(key) if isinstance(spec, dict) else None

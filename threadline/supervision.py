@@ -7,7 +7,8 @@ from typing import Any
 from .config import fence_untrusted_history
 from .drivers import PeerRunResult
 from .sandbox import (
-    check_file_scope_and_locks, compute_sandbox_changeset, load_sandbox_metadata, run_isolated_verify_cmds,
+    check_delivery_unchanged, check_file_scope_and_locks, compute_sandbox_changeset, load_sandbox_metadata,
+    run_isolated_verify_cmds,
 )
 
 
@@ -68,6 +69,7 @@ def run_supervised_rounds(
     verify_cmds: list[str],
     max_auto_fix: int,
     timeout_sec: int,
+    cooperative_files: tuple[str, ...] = (),
     progress_cb=None,
 ) -> dict[str, Any]:
     """在隔离沙箱内执行首轮调用 + 最多 max_auto_fix 轮确定性硬门禁自动打回（带环境死卡与无进展熔断）。"""
@@ -117,6 +119,7 @@ def run_supervised_rounds(
             primary_root=primary_root,
             workspace=ws,
             touch_files=touch_files,
+            cooperative_files=cooperative_files,
             forbidden_files=forbidden_files,
             verbatim_locks=verbatim_locks,
         )
@@ -130,9 +133,8 @@ def run_supervised_rounds(
             timeout_sec=min(180, max(20, timeout_sec)),
         )
 
-        if verify_cmds and (load_sandbox_metadata(sb_root) != sb_meta
-                            or compute_sandbox_changeset(sb_root, sb_meta, max_diff_chars=0)["digest"] != last_cs["digest"]):
-            raise ValueError("验收命令改变了待交付文件，请将测试输出放到临时目录后重试")
+        if verify_cmds:
+            check_delivery_unchanged(sb_root, sb_meta, last_cs["digest"], "验收命令")
 
         pushback_txt = str((run.structured or {}).get("pushback") or "").strip() if output_mode == "code" else ""
         empty_change = output_mode == "code" and not last_cs["modified_or_added"] and not last_cs["deleted"]

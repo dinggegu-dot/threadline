@@ -54,6 +54,7 @@ from .response_schemas import (
     AUDIT_SCHEMA, DELEGATE_CODE_SCHEMA, ELEVATE_UI_SCHEMA, OPTIMIZE_SCHEMA, REPLY_SCHEMA, TRY_FIX_SCHEMA,
 )
 from .sandbox import (
+    check_delivery_unchanged,
     check_file_scope_and_locks,
     compute_sandbox_changeset,
     create_isolated_sandbox,
@@ -2393,6 +2394,7 @@ class BridgeService:
                     src, base_changes, primary_root=primary_root,
                     workspace=original_workspace(meta, self.paths.home),
                     touch_files=parent_spec["touch_files"], forbidden_files=parent_spec["forbidden_files"],
+                    cooperative_files=parent_spec.get("cooperative_files", []),
                     verbatim_locks=parent_spec.get("verbatim_locks", []),
                 )["passed"]:
                     raise ValueError("前序工单不再满足原始契约，请先返工")
@@ -2763,6 +2765,7 @@ class BridgeService:
             image_paths=(),
             initial_resume_sid=resume_sid,
             touch_files=effective_touch,
+            cooperative_files=tuple(spec.get("cooperative_files", [])),
             forbidden_files=effective_forbid,
             verbatim_locks=effective_locks,
             verify_cmds=effective_cmds,
@@ -2780,6 +2783,7 @@ class BridgeService:
                 Path(sb_meta["exec_cwd"]), shots_dir=Path(sb_meta["tmp_dir"]) / "shots",
                 prefix="after", entry=spec.get("entry", ""), sandbox_meta=sb_meta, home=self.paths.home,
             )
+            check_delivery_unchanged(sb_root, sb_meta, changeset["digest"], "页面检查")
             visual_ok = bool(visual.get("captured") and visual.get("passed"))
             gate_report.update(visual_captured=bool(visual.get("captured")), visual_passed=visual_ok,
                                after_issues=visual.get("issues") or [], passed=gate_report["passed"] and visual_ok)
@@ -3111,6 +3115,7 @@ class BridgeService:
         before_visual: dict[str, Any] = {"captured": False, "passed": True, "issues": [], "screenshots": []}
         visual_active = bool(visual_check)
         if visual_active:
+            before_digest = compute_sandbox_changeset(sb_root, sb_meta, max_diff_chars=0)["digest"]
             if _progress_cb is not None:
                 _progress_cb("visual_before", "启动阅后即焚无头 Chrome 实拍改前双视口截图与 DOM 体检")
             try:
@@ -3129,6 +3134,7 @@ class BridgeService:
                 if entry.strip():
                     raise
                 visual_active = False
+            check_delivery_unchanged(sb_root, sb_meta, before_digest, "改前页面检查")
 
         before_shots = tuple(
             Path(p) for p in (before_visual.get("screenshots") or [])
@@ -3216,6 +3222,7 @@ class BridgeService:
         # 3. 有界前后端双脑同沙箱联调（仅当 Antigravity 明确提出 backend_coop_requests 且 auto_coop=True 时触发 1 轮 Codex）
         coop_reqs = [str(x).strip() for x in (latest_structured.get("backend_coop_requests") or []) if str(x).strip()][:3]
         coop_report: dict[str, Any] | None = None
+        cooperative_files: list[str] = []
         if auto_coop and coop_reqs and not str(latest_structured.get("pushback") or "").strip():
             coop_rt = "codex" if ("codex" in self.drivers and _probe_driver(self.drivers["codex"]).available) else ""
             if coop_rt and coop_rt != target:
@@ -3224,7 +3231,7 @@ class BridgeService:
                 # 仅将后端协作实际新增的路径加入许可范围，不给前端整仓写权限。
                 if load_sandbox_metadata(sb_root) != sb_meta:
                     raise ValueError("协作前隔离区元数据已变化")
-                pre_coop = compute_sandbox_changeset(sb_root, sb_meta) if clean_front else {}
+                pre_coop = compute_sandbox_changeset(sb_root, sb_meta, max_diff_chars=0) if clean_front else {}
                 coop_prompt = (
                     f"你正在与 {self._label(target)} 在同一隔离沙箱（{exec_cwd}）进行前后端原位联调。\n"
                     f"{self._label(target)} 已完成前端交互重构，现请求后端配合补齐以下轻量接口/字段诉求：\n"
@@ -3242,10 +3249,10 @@ class BridgeService:
                     timeout_sec=min(180, timeout_sec),
                 )
                 if clean_front:
-                    post_coop = compute_sandbox_changeset(sb_root, sb_meta)
+                    post_coop = compute_sandbox_changeset(sb_root, sb_meta, max_diff_chars=0)
                     pre_files = set(pre_coop["modified_or_added"] + pre_coop["deleted"])
                     post_files = set(post_coop["modified_or_added"] + post_coop["deleted"])
-                    clean_front.extend(sorted(post_files - pre_files))
+                    cooperative_files = sorted(post_files - pre_files)
                 coop_report = {
                     "pushback": str((coop_run.structured or {}).get("pushback") or "").strip()[:500],
                     "executed_by": coop_rt,
@@ -3273,6 +3280,7 @@ class BridgeService:
                 workspace=ws,
                 touch_files=clean_front,
                 forbidden_files=clean_forbid,
+                cooperative_files=cooperative_files,
             )
             last_verify = run_isolated_verify_cmds(
                 sb_root,
@@ -3281,6 +3289,8 @@ class BridgeService:
                 home=self.paths.home,
                 timeout_sec=min(150, max(20, timeout_sec)),
             )
+            if clean_cmds:
+                check_delivery_unchanged(sb_root, sb_meta, last_cs["digest"], "验收命令")
             if visual_active:
                 if _progress_cb is not None:
                     _progress_cb("visual_after", "无头 Chrome 复验改后 0 JS 报错、窄屏零溢出与关动效可见性")
@@ -3292,6 +3302,7 @@ class BridgeService:
                     sandbox_meta=sb_meta,
                     home=self.paths.home,
                 )
+                check_delivery_unchanged(sb_root, sb_meta, last_cs["digest"], "改后页面检查")
 
             has_edits = bool(last_cs["modified_or_added"] or last_cs["deleted"])
             if visual_active and not after_visual.get("captured"):
@@ -3382,6 +3393,7 @@ class BridgeService:
             "goal": safe_complaint,
             "entry": entry,
             "touch_files": clean_front,
+            "cooperative_files": cooperative_files,
             "visual_check": visual_active,
             "forbidden_files": clean_forbid,
             "verify_cmds": clean_cmds,
@@ -3393,6 +3405,7 @@ class BridgeService:
             "auto_bounces_used": bounces_used,
             "circuit_breaker": circuit_breaker,
             "verify_passed": bool(last_verify.get("passed", True)),
+            "scope_and_locks": last_scope,
             "visual_captured": visual_active,
             "visual_passed": vis_passed,
             "before_issues": before_visual.get("issues") or [],
@@ -3422,7 +3435,7 @@ class BridgeService:
             },
             task_slug=slug,
             spec=spec_record,
-            verify_report=gate_summary,
+            verify_report={**gate_summary, "verification": last_verify},
             auto_fix_used=bounces_used,
         )
 

@@ -573,6 +573,13 @@ def compute_sandbox_changeset(
 # 第 1 层确定性代码硬门禁：文件范围校验 + 原样字面量抽检 + Seatbelt 客观执行 verify_cmds
 # ---------------------------------------------------------------------------
 
+def check_delivery_unchanged(root: Path, meta: dict, digest: str, source: str) -> None:
+    """任何验收步骤都不能自行改写它负责证明的交付物。"""
+    if (load_sandbox_metadata(root) != meta
+            or compute_sandbox_changeset(root, meta, max_diff_chars=0)["digest"] != digest):
+        raise ValueError(f"{source}改变了待交付文件，请将测试输出放到临时目录后重试")
+
+
 def check_file_scope_and_locks(
     sandbox_root: Path,
     changeset: dict[str, Any],
@@ -580,6 +587,7 @@ def check_file_scope_and_locks(
     primary_root: Path,
     workspace: Path,
     touch_files: Iterable[str] = (),
+    cooperative_files: Iterable[str] = (),
     forbidden_files: Iterable[str] = (),
     verbatim_locks: Iterable[str] = (),
     overlay: dict[str, bytes | None] | None = None,
@@ -596,10 +604,12 @@ def check_file_scope_and_locks(
     forbidden_hits: list[str] = []
     out_of_scope_hits: list[str] = []
 
+    # 后端协作记录的是仓库根相对的实际路径。文件名中的 [、* 不能扩大下一轮授权。
+    exact = set(cooperative_files)
     for rel in all_touched:
         if any(_path_matches_pattern(rel, fp) for fp in forbid_pats):
             forbidden_hits.append(rel)
-        elif allowed_pats and not any(_path_matches_pattern(rel, ap) for ap in allowed_pats):
+        elif allowed_pats and rel not in exact and not any(_path_matches_pattern(rel, ap) for ap in allowed_pats):
             out_of_scope_hits.append(rel)
 
     locks = [str(s) for s in verbatim_locks if isinstance(s, str) and s.strip()]
@@ -809,7 +819,8 @@ def run_isolated_verify_cmds(
                 out_txt = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
                 err_txt = f"Command timed out after {timeout_sec}s"
             dur_ms = int((time.monotonic() - started) * 1000)
-            combined_tail, _ = redact_secrets((out_txt + "\n" + err_txt).strip()[-2400:])
+            redacted, _ = redact_secrets((out_txt + "\n" + err_txt).strip())
+            combined_tail = redacted[-2400:]
             ok = (rc == 0) and not timed_out
             results.append({
                 "command": cmd_str,
@@ -890,6 +901,7 @@ def pre_rebase_and_apply_sandbox(
         checks = check_file_scope_and_locks(
             root, cs, primary_root=primary, workspace=workspace,
             touch_files=contract.get("touch_files") or [], forbidden_files=contract.get("forbidden_files") or [],
+            cooperative_files=contract.get("cooperative_files", []),
             verbatim_locks=contract.get("verbatim_locks") or [],
             overlay=plan.overlay,
         )
@@ -915,9 +927,7 @@ def pre_rebase_and_apply_sandbox(
                 report = run_isolated_verify_cmds(
                     root, plan.commands, meta=meta, home=home, timeout_sec=verify_timeout_sec,
                 )
-                if (load_sandbox_metadata(root) != meta
-                        or compute_sandbox_changeset(root, meta, max_diff_chars=0)["digest"] != before):
-                    raise ValueError("合体验证修改了沙箱文件，请重新验收")
+                check_delivery_unchanged(root, meta, before, "合体验证")
                 if not report["passed"]:
                     return {
                         "applied": False, "combined_verify_failed": True,
