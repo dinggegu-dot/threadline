@@ -32,6 +32,7 @@ from .config import (
     validate_workspace,
 )
 from .drivers import DriverInvocationError, PeerRunResult, build_driver_registry
+from .evidence import verify_findings_evidence
 from .git_truth import (
     _snapshot_main_dirty_digest,
     apply_worktree_changeset,
@@ -186,63 +187,6 @@ def _probe_driver(drv: Any, *, force_refresh: bool = False):
         except TypeError:
             return drv.probe()
     return drv.probe()
-
-
-def _verify_findings_evidence(
-    findings: list[Any],
-    *,
-    run_evidence: list[dict[str, Any]],
-    inlined_manifest: list[dict[str, Any]],
-    dirty_files: list[dict[str, Any]] | None = None,
-    has_diff_excerpt: bool = False,
-) -> dict[str, Any]:
-    """确定性反幻觉核验：交叉比对 findings.location 与本轮真实读盘/预内联文件集，标出未核验位置。"""
-    verified_tokens: set[str] = set()
-    for ev in run_evidence or []:
-        for key in ("path", "detail"):
-            raw = str(ev.get(key) or "").strip()
-            if raw:
-                verified_tokens.add(raw)
-                verified_tokens.add(Path(raw).name)
-    for item in inlined_manifest or []:
-        for key in ("path", "abs_path"):
-            raw = str(item.get(key) or "").strip()
-            if raw:
-                verified_tokens.add(raw)
-                verified_tokens.add(Path(raw).name)
-    if has_diff_excerpt:
-        for df in dirty_files or []:
-            raw = str(df.get("path") or "").strip()
-            if raw:
-                verified_tokens.add(raw)
-                verified_tokens.add(Path(raw).name)
-
-    verified_cnt = 0
-    unverified_locs: list[str] = []
-    for f in findings or []:
-        if not isinstance(f, dict):
-            continue
-        loc = str(f.get("location") or "").strip()
-        file_part = loc.split(":")[0].strip()
-        if not file_part:
-            continue
-        base_name = Path(file_part).name
-        is_verified = (
-            file_part in verified_tokens
-            or base_name in verified_tokens
-            or any(file_part in tok or tok.endswith("/" + file_part) for tok in verified_tokens if len(tok) >= 3)
-        )
-        if is_verified:
-            verified_cnt += 1
-        else:
-            unverified_locs.append(loc)
-
-    return {
-        "inlined_files": [m["path"] for m in (inlined_manifest or [])],
-        "verified_findings": verified_cnt,
-        "unverified_findings": len(unverified_locs),
-        "unverified_locations": unverified_locs[:15],
-    }
 
 
 def _task_card(head: dict[str, Any]) -> dict[str, Any]:
@@ -1189,12 +1133,13 @@ class BridgeService:
         )
 
         snap = capture_workspace_snapshot(ws, disk, focus_files=extras)
-        evidence_audit = _verify_findings_evidence(
+        evidence_audit = verify_findings_evidence(
             run.structured.get("findings") or [],
             run_evidence=run.evidence,
             inlined_manifest=inlined_manifest,
-            dirty_files=disk.get("dirty_files") or [],
-            has_diff_excerpt=bool(disk.get("diff_excerpt")),
+            workspace=ws,
+            git_root=Path(disk["git_root"]) if disk.get("git_root") else None,
+            diff_excerpt=str(disk.get("diff_excerpt") or ""),
         )
         summary = str(run.structured.get("summary") or run.raw_text[:200])
         ex = self.ledger.record(
