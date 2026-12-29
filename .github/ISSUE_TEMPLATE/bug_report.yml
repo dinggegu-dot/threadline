@@ -1,0 +1,29 @@
+name: 问题报告 · Bug report
+description: 用一组能安全公开的操作复现问题。Describe a reproducible issue.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请只使用合成示例。不要粘贴会话、密钥、真实路径或完整配置。安全问题请先看 SECURITY.md。
+        Use synthetic examples. See SECURITY.md for private reports.
+  - type: input
+    id: environment
+    attributes:
+      label: 版本与运行环境 · Versions
+      description: Threadline commit or version, macOS and Python versions, host or CLI.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 最小复现 · Steps to reproduce
+      description: 从哪个命令或工具开始？能用临时目录或 demo 重现吗？
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 实际与预期 · Observed and expected results
+      description: 涉及文件时说明原件、隔离副本和撤回包的状态，省略实际内容。
+    validations:
+      required: true
