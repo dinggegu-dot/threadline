@@ -27,7 +27,7 @@ from .file_clone import copy_entry_cow as _copy_entry_cow
 from .file_transaction import (RecoveryRequired, checked_path, commit_files, file_hash,
                                remove_empty_dirs, storage_lock)
 from .config import (FORBIDDEN_HOME_SUBPATHS, atomic_write_private_json, is_forbidden_path,
-                     owner_home, redact_secrets, validate_workspace)
+                     owner_home, private_locations, redact_secrets, validate_workspace, volume_key)
 from .merge_plan import MergePlan, build_plan, prepared_sources, verification_overlay
 from .git_commands import changed_paths, git as _git
 from .git_truth import create_isolated_worktree, find_git_root, remove_isolated_worktree
@@ -119,9 +119,8 @@ def _capture_flat_tree_hashes(
     out: dict[str, str] = {}
     root_res = root.resolve()
     # 不跟随目录软链，禁区只需每次扫描解析一次，避免对每个文件重复解析全部主目录规则。
-    base = (home or owner_home()).resolve()
-    forbidden = {(base / rel).resolve() for rel in FORBIDDEN_HOME_SUBPATHS}
-    if root_res in forbidden or forbidden.intersection(root_res.parents):
+    key, forbidden = private_locations(home)
+    if any(key(str(part)) in forbidden for part in (root_res, *root_res.parents)):
         raise ValueError("禁止扫描敏感目录")
 
     def fail(error):
@@ -135,7 +134,7 @@ def _capture_flat_tree_hashes(
             if d in _STAGING_SKIP_NAMES or d.startswith(".venv") or d in SANDBOX_INTERNAL_NAMES:
                 continue
             d_rel = f"{rel_dir}/{d}" if rel_dir else d
-            if d_rel in ignored or (cur / d) in forbidden or (cur / d).is_symlink():
+            if d_rel in ignored or key(str(cur / d)) in forbidden or (cur / d).is_symlink():
                 continue
             pruned.append(d)
         dirnames[:] = pruned
@@ -148,7 +147,7 @@ def _capture_flat_tree_hashes(
                 continue
             fp = cur / fname
             try:
-                if fp.is_symlink() or fp in forbidden:
+                if fp.is_symlink() or key(str(fp)) in forbidden:
                     continue
                 st = fp.lstat()
                 if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
@@ -587,8 +586,9 @@ def check_file_scope_and_locks(
 
     # 后端协作记录的是仓库根相对的实际路径。文件名中的 [、* 不能扩大下一轮授权。
     exact = set(cooperative_files)
+    key = volume_key(primary_root)
     for rel in all_touched:
-        if any(_path_matches_pattern(rel, fp) for fp in forbid_pats):
+        if any(_path_matches_pattern(rel, fp) or _path_matches_pattern(key(rel), key(fp)) for fp in forbid_pats):
             forbidden_hits.append(rel)
         elif allowed_pats and rel not in exact and not any(_path_matches_pattern(rel, ap) for ap in allowed_pats):
             out_of_scope_hits.append(rel)

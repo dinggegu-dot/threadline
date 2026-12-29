@@ -1,7 +1,12 @@
+import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from threadline.config import is_forbidden_path, validate_workspace
+from threadline.sandbox import _capture_flat_tree_hashes, check_file_scope_and_locks
 from threadline.scope import normalize_scope_pattern, path_matches_pattern, patterns_overlap
 
 
@@ -23,6 +28,30 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(normalize_scope_pattern(str(self.ws / ".env"), self.root, self.ws), "apps/server/.env")
         self.assertTrue(path_matches_pattern("apps/server/.env", "apps/server/"))
         self.assertFalse(path_matches_pattern("apps/server2/.env", "apps/server/"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin 卷名规则")
+    def test_case_insensitive_volume_blocks_aliases_without_widening_the_allowlist(self):
+        private = self.base / ".SSH"
+        private.mkdir()
+        (private / "fixture").write_text("offline")
+        if not (self.base / ".ssh").is_dir():
+            self.skipTest("本机临时卷区分大小写")
+        self.assertTrue(private.samefile(self.base / ".ssh"))
+        self.assertTrue(is_forbidden_path(private / "fixture", home=self.base))
+        with self.assertRaises(ValueError):
+            validate_workspace(private, home=self.base)
+        self.assertNotIn(".SSH/fixture", _capture_flat_tree_hashes(self.base, home=self.base))
+
+        def gate(touch, forbidden):
+            return check_file_scope_and_locks(
+                self.root, {"modified_or_added": ["Docs/Cafe\u0301.md"]}, primary_root=self.root,
+                workspace=self.root, touch_files=touch, forbidden_files=forbidden, verbatim_locks=[],
+            )
+        self.assertFalse(gate([], ["docs/CAFÉ.md"])["passed"])
+        self.assertFalse(gate([], ["DOCS/*.MD"])["passed"])
+        self.assertFalse(gate(["docs/CAFÉ.md"], [])["passed"])
+        with patch.object(os, "pathconf", return_value=1):
+            self.assertTrue(gate([], ["docs/CAFÉ.md"])["passed"])
 
     def test_scope_is_independent_of_files_that_already_exist(self):
         before = normalize_scope_pattern("notes.md", self.root, self.ws)

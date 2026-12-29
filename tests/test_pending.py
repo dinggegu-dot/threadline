@@ -101,6 +101,15 @@ with reserve_work(Path(sys.argv[1]), {'workspace': sys.argv[2], 'task_slug': 'op
         self.assertTrue(Path(replacement["sandbox_root"]).is_dir())
         self.assertEqual(len(self.driver.calls), 2)
 
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin 卷名规则")
+    def test_dispatch_rejects_case_aliases_on_an_insensitive_volume(self):
+        with patch("os.pathconf", return_value=0):
+            self.service.peer_delegate(self.ws, "first", task_slug="first", touch_files=["Docs/*.md"],
+                                       output_mode="prose", auto_fix_rounds=0)
+            with self.assertRaisesRegex(ValueError, "重叠"):
+                self.service.peer_delegate(self.ws, "second", task_slug="second", touch_files=["docs/readme.MD"])
+        self.assertEqual(len(self.driver.calls), 1)
+
     def test_reject_invalid_scope_before_calling_driver(self):
         for key in ("touch_files", "forbidden_files"):
             with self.assertRaises(ValueError):

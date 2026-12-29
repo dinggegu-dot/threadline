@@ -33,6 +33,7 @@ from .config import (
     redact_secrets,
     validate_extra_read_paths,
     validate_workspace,
+    volume_key,
 )
 from .drivers import DriverInvocationError, PeerRunResult, build_driver_registry
 from .evidence import verify_findings_evidence
@@ -2240,6 +2241,7 @@ class BridgeService:
         for entry in forbidden_files:
             normalize_scope_pattern(entry, primary_root, ws)
         proposed = [normalize_scope_pattern(x, primary_root, ws) for x in touch_files]
+        key = volume_key(primary_root)
         request = {
             "workspace": str(ws), "project_key": str(primary_root), "task_slug": new_slug,
             "spec": {"touch_files": touch_files}, "status": "running",
@@ -2276,7 +2278,7 @@ class BridgeService:
                 patterns.extend((head.get("snapshot") or {}).get("changed_files") or [])
                 for new in proposed:
                     for old in patterns:
-                        if patterns_overlap(new, old):
+                        if patterns_overlap(new, old) or patterns_overlap(key(new), key(old)):
                             raise ValueError(
                                 f"与工单 {other!r} 的路径重叠（{new} 和 {old}）。请先处理原工单，"
                                 "或在明确要同时修改时指定 allow_overlap。"
