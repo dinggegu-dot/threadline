@@ -116,8 +116,8 @@ def _bad_json_constant(_: str):
 def _server(host: str, repo: str) -> dict:
     return {
         "command": "/usr/bin/python3",
-        "args": ["-B", "-m", "threadline.mcp_server", "--runtime", host],
-        "env": {"PYTHONPATH": repo, "PYTHONUTF8": "1"},
+        "args": ["-I", "-B", "-X", "utf8", str(Path(repo) / "scripts/serve_mcp.py"), "--runtime", host],
+        "env": {"PYTHONUTF8": "1"},
     }
 
 
@@ -138,20 +138,21 @@ def _json_config(text: str, host: str, repo: str) -> str:
 
 
 def _codex_config(text: str, repo: str) -> str:
+    server = _server("codex", repo)
     block = (
         "[mcp_servers.threadline]\n"
-        'command = "/usr/bin/python3"\n'
-        'args = ["-B", "-m", "threadline.mcp_server", "--runtime", "codex"]\n'
+        f'command = {json.dumps(server["command"])}\n'
+        f'args = {json.dumps(server["args"], ensure_ascii=False)}\n'
         "startup_timeout_sec = 20\n"
         "tool_timeout_sec = 240\n\n"
         "[mcp_servers.threadline.env]\n"
-        f'PYTHONPATH = {json.dumps(repo, ensure_ascii=False)}\n'
-        'PYTHONUTF8 = "1"\n'
+        f'PYTHONUTF8 = {json.dumps(server["env"]["PYTHONUTF8"])}\n'
     )
     return update_codex_toml(text, block)
 
 
 def _dsh_mcp_yaml_block(repo_str: str) -> str:
+    server = _server("deepseek", repo_str)
     return (
         "# THREADLINE_MCP_START\n"
         "- insert:\n"
@@ -160,11 +161,10 @@ def _dsh_mcp_yaml_block(repo_str: str) -> str:
         "      config:\n"
         "        transport: stdio\n"
         "        serverName: threadline\n"
-        '        command: "/usr/bin/python3"\n'
-        '        args: ["-B", "-m", "threadline.mcp_server", "--runtime", "deepseek"]\n'
+        f'        command: {json.dumps(server["command"])}\n'
+        f'        args: {json.dumps(server["args"], ensure_ascii=False)}\n'
         "        env:\n"
-        f'          PYTHONPATH: {json.dumps(repo_str, ensure_ascii=False)}\n'
-        '          PYTHONUTF8: "1"\n'
+        f'          PYTHONUTF8: {json.dumps(server["env"]["PYTHONUTF8"])}\n'
         "        toolCallTimeoutMs: 240000\n"
         "        failOnStartupError: false\n"
         "# THREADLINE_MCP_END"
