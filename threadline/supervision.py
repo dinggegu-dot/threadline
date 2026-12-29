@@ -135,8 +135,7 @@ def run_supervised_rounds(
             raise ValueError("验收命令改变了待交付文件，请将测试输出放到临时目录后重试")
 
         pushback_txt = str((run.structured or {}).get("pushback") or "").strip() if output_mode == "code" else ""
-        expect_file_edits = bool(touch_files or verify_cmds) and output_mode == "code"
-        empty_change = expect_file_edits and not last_cs["modified_or_added"] and not last_cs["deleted"]
+        empty_change = output_mode == "code" and not last_cs["modified_or_added"] and not last_cs["deleted"]
         gate_passed = last_scope["passed"] and last_verify["passed"] and not empty_change and not pushback_txt
 
         round_traces.append({

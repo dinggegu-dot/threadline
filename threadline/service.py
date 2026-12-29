@@ -45,6 +45,7 @@ from .git_truth import (
     create_isolated_worktree,
     find_git_root,
 )
+from .handoff_review import failed_review, review_hint, task_card
 from .ledger import VALID_PIN_CATEGORIES, VALID_SCOPES, BridgeLedger
 from .panel import synthesize_panel
 from .pending import reserve_work
@@ -89,32 +90,6 @@ def _probe_driver(drv: Any, *, force_refresh: bool = False):
         except TypeError:
             return drv.probe()
     return drv.probe()
-
-
-def _task_card(head: dict[str, Any]) -> dict[str, Any]:
-    """列表只展示已记录的验收结果。预览时才读取当前文件进行比较。"""
-    status = head["status"]
-    bundle = head.get("undo_bundle_path")
-    undo = bool(status == "applied" and bundle and (Path(bundle) / "manifest.json").is_file())
-    if status in {"applied", "undone", "discarded"}:
-        next_action = "undo" if undo else None
-    elif head["kind"] == "try_worktree":
-        next_action = "review_legacy_diff"
-    else:
-        next_action = "preview" if status == "ready" else "iterate"
-    return {
-        "task_slug": head.get("task_slug") or head["id"], "exchange_id": head["id"],
-        "status": status, "round_index": head["round_index"], "target_runtime": head["target_runtime"],
-        "gate_passed": (head.get("verify_report") or {}).get("passed"),
-        "changed_files": (head.get("snapshot") or {}).get("changed_files") or [],
-        "can_undo": undo, "next_action": next_action, "created_iso": head["created_iso"],
-        "summary_evidence": fence_untrusted_history(head.get("summary") or ""),
-    }
-
-
-def _review_hint(slug: str) -> str:
-    return (f"调用 peer_apply(action='preview', task_slug='{slug}') 核对实际差异和冲突。"
-            "向用户展示结果，确认后用返回的 exchange_id 作为 task_slug，携带 review_token 执行 apply。")
 
 
 def _sandbox_operation(method):
@@ -2601,7 +2576,7 @@ class BridgeService:
             f"硬门禁已通过（自动打回修补 {bounces_used} 轮，剩余自动返工额度 {rem_budget} 轮）。"
             "请核对 delivery.assumptions、required_cases 与用户方案意图：若发现遗漏且剩余额度 > 0，直接调用 "
             f"peer_iterate(task_slug='{slug}', is_auto_review=True, feedback='...') 让 {self._label(target)} 补齐；"
-            + _review_hint(slug)
+            + review_hint(ex["id"])
             if gate_report["passed"] else
             f"硬门禁未完全通过（circuit_breaker={gate_report['circuit_breaker'] or 'none'}，已自动尝试 {bounces_used} 轮）。"
             f"请查看 gate_report 与 pushback，可调用 peer_iterate(task_slug='{slug}', feedback='...') 继续指导修复或向用户说明卡点。"
@@ -2862,7 +2837,7 @@ class BridgeService:
             "changeset": changeset,
             "delivery": run.structured,
             "prose_output": run.raw_text if norm_mode == "prose" else None,
-            "apply_hint": (_review_hint(slug)
+            "apply_hint": (review_hint(ex["id"])
                            if gate_report["passed"] else "硬门禁未通过，请先核对失败原因。"),
         }
         return self._attach_pulse(payload, ws, linked)
@@ -2907,7 +2882,7 @@ class BridgeService:
             pending = recovery.pending(self.paths.backups_dir)
             tasks = []
             for head in heads[:20]:
-                card = _task_card(head)
+                card = task_card(head)
                 if head["id"] in pending:
                     card.update(recovery.notice(pending[head["id"]]))
                 tasks.append(card)
@@ -2937,7 +2912,7 @@ class BridgeService:
         pending_bundle = recovery.pending(self.paths.backups_dir).get(head["id"])
         if pending_bundle and norm_act == "preview":
             return self._attach_pulse({
-                "action": "preview", **_task_card(head), "can_apply": False, **recovery.notice(pending_bundle),
+                "action": "preview", **task_card(head), "can_apply": False, **recovery.notice(pending_bundle),
             }, ws, linked)
         recovery.require_resolved(pending_bundle)
         slug = head.get("task_slug") or head["id"]
@@ -2963,11 +2938,7 @@ class BridgeService:
             spec = task_contract(head)
             if head["status"] != "ready" or (head.get("verify_report") or {}).get("passed") is not True:
                 if preview:
-                    return self._attach_pulse({
-                        "action": "preview", **_task_card(head), "can_apply": False,
-                        "reason": "验收未通过，请查看失败原因并在隔离区返工。",
-                        "circuit_breaker": (head.get("verify_report") or {}).get("circuit_breaker"),
-                    }, ws, linked)
+                    return self._attach_pulse(failed_review(head), ws, linked)
                 raise ValueError("硬门禁未通过，请返工后再合入")
             apply_res = pre_rebase_and_apply_sandbox(
                 sb_root,
@@ -3478,7 +3449,7 @@ class BridgeService:
             "changed_files": sorted([*last_cs["modified_or_added"], *last_cs["deleted"]]),
             "diff_excerpt": last_cs["diff_excerpt"][:4500],
             "apply_hint": "硬门禁未通过，请先核对失败原因。" if not all_passed else (
-                _review_hint(slug) +
+                review_hint(ex["id"]) +
                 f"如需微调细节可调用 peer_iterate(task_slug='{slug}', feedback='...')。"
             ),
         }

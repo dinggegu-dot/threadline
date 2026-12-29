@@ -14,6 +14,12 @@ _ANSI = re.compile(
 )
 _STATUS = {"ready": "待审阅", "needs_revision": "待返工", "applied": "已合入", "discarded": "已丢弃",
            "undone": "已撤回", "ok": "待核对"}
+_STOP_REASONS = {
+    "budget_exhausted": "已用完本次自动返工次数",
+    "identical_error_no_progress": "连续两轮出现相同问题，已暂停自动返工",
+    "env_blocked": "运行环境受限或命令超时",
+    "architectural_pushback": "需要先确认方案",
+}
 _NEXT = {
     "preview": "查看合入预览",
     "iterate": "在隔离区返工后重新预览",
@@ -65,7 +71,7 @@ def _render_list(payload: dict) -> list[str]:
             lines.append(f"  下一步  {next_step}")
         if task.get("recovery_path"):
             lines.append(f"  恢复包  {_text(task['recovery_path'])}")
-    if any(task.get("next_action") == "preview" for task in tasks):
+    if any(task.get("next_action") in {"preview", "iterate"} for task in tasks):
         lines.extend(["", "用 review <工单 ID> 查看指定工单，保留原工作区参数。"])
     if not tasks and not payload.get("has_more"):
         lines.append("检查 --workspace 指向的目录。想先试用可运行 python3 -B -m threadline demo。")
@@ -101,9 +107,12 @@ def _render_preview(payload: dict) -> list[str]:
     if payload.get("recovery_path"):
         lines.append(f"恢复包  {_text(payload['recovery_path'])}")
     if payload.get("circuit_breaker"):
-        lines.append(f"验收中止原因  {_text(payload['circuit_breaker'])}")
+        lines.append(_STOP_REASONS.get(payload["circuit_breaker"], "已暂停自动返工"))
+    if payload.get("gate_evidence"):
+        lines.extend(["", "上次验收记录（节选）", _text(payload["gate_evidence"], multiline=True)])
 
     for label, key in (
+        ("禁止改动", "forbidden_hits"), ("超出范围", "out_of_scope_hits"),
         ("冲突", "conflicting_files"), ("新增", "added"), ("修改", "modified"), ("删除", "deleted"),
         ("主目录同期变化", "main_drifted_files"), ("已计算三方合并", "auto_merged"),
     ):
@@ -126,6 +135,8 @@ def _render_preview(payload: dict) -> list[str]:
 
     if next_step := _next(payload):
         lines.extend(["", f"下一步  {next_step}"])
+    if payload.get("gate_passed") is False and re.fullmatch(r"ex-[a-f0-9]{12}", str(payload.get("exchange_id"))):
+        lines.append(f"在原工作区运行  python3 -B -m threadline iterate '填写返工要求' --slug {payload['exchange_id']}")
     if payload.get("can_apply") is True and payload.get("review_token"):
         lines.append(f"确认值（review_token）  {_text(payload['review_token'])}")
     return lines

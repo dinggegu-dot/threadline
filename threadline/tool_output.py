@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from .config import fence_untrusted_history
@@ -22,7 +23,9 @@ _RECEIPT_FIELDS = (
     "omitted_pins_count", "active_delegations_count", "upserted_count",
 )
 _ERROR_FIELDS = ("error", "message", "reason")
-_DETAIL_FIELDS = ("gate_report", "conflicting_files", "inbox_pulse")
+_DETAIL_FIELDS = ("gate_report", "gate_evidence", "inbox_pulse")
+_PATH_FIELDS = ("conflicting_files", "forbidden_hits", "out_of_scope_hits", "added", "modified", "deleted",
+                "main_drifted_files", "auto_merged", "changed_files", "applied_files", "deleted_files")
 _ROW_IDENTITY = ("id", "exchange_id", "session_id", "job_id", "result_exchange_id", "task_slug", "status", "active", "pin")
 
 _JOB_ROW = ("job_id", "result_exchange_id", "task_slug", "status", "stage", "kind")
@@ -141,6 +144,35 @@ def _short_message(value: Any) -> Any:
     return value[:1200] + "…"
 
 
+def _add_paths(out: _Compact, payload: dict[str, Any]) -> set[str]:
+    """保留完整的路径前缀及省略数。每一组分到预算，冲突和越界不会被大段差异挤掉。"""
+    groups = [key for key in _PATH_FIELDS if isinstance(payload.get(key), list)]
+    omitted = {}
+    for i, key in enumerate(groups):
+        values = payload[key]
+        # 预留省略数与只读查看提示。逐项计算 JSON 转义后的 UTF-8 字节数。
+        limit = min(_MAX_FIELD_BYTES, (out.remaining - 1024) // (len(groups) - i))
+        encoded = []
+        size = 2
+        for value in values:
+            entry = _encode(value)
+            size += len(entry.encode("utf-8")) + bool(encoded)
+            if size > limit:
+                break
+            encoded.append(entry)
+        if not out.add_encoded(key, "[" + ",".join(encoded) + "]"):
+            encoded.clear()
+        if len(encoded) != len(values):
+            omitted[key] = len(values) - len(encoded)
+    if omitted:
+        out.add("omitted_paths", omitted)
+        ident = payload.get("exchange_id")
+        if payload.get("action") == "preview" and isinstance(ident, str) and re.fullmatch(r"ex-[0-9a-f]{12}", ident):
+            out.add("review_hint", f"完整路径请在原工作区用 python3 -B -m threadline review {ident} 查看。"
+                    "如指定过 --workspace 或 --state-dir，请保留相同参数。")
+    return set(groups)
+
+
 def _add_field(out: _Compact, key: str, value: Any) -> None:
     if isinstance(value, dict) and key in _COMPACT_MAPPINGS:
         value = _fields(value, _COMPACT_MAPPINGS[key])
@@ -172,8 +204,9 @@ def tool_text(payload: dict[str, Any]) -> str:
         if isinstance(rows, list):
             out.add_rows(key, rows, names)
     _add_diff(out, payload)
+    paths = _add_paths(out, payload)
 
-    handled = {*_RECEIPT_FIELDS, *_ERROR_FIELDS, *_ROW_FIELDS, "truncated", "diff_evidence", "diff_incomplete"}
+    handled = {*_RECEIPT_FIELDS, *_ERROR_FIELDS, *_ROW_FIELDS, *paths, "truncated", "diff_evidence", "diff_incomplete"}
     for key in dict.fromkeys((*_DETAIL_FIELDS, *payload)):
         if key not in handled and key in payload:
             _add_field(out, key, payload[key])
