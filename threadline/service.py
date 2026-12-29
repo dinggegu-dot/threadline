@@ -1,7 +1,6 @@
 """CLI 和 MCP 共用的跨端协作服务。"""
 from __future__ import annotations
 
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 import fcntl
@@ -46,7 +45,11 @@ from .git_truth import (
     find_git_root,
 )
 from .ledger import VALID_PIN_CATEGORIES, VALID_SCOPES, BridgeLedger
+from .panel import synthesize_panel
 from .readers import latest_session_header, latest_session_snapshot, search_sessions
+from .response_schemas import (
+    AUDIT_SCHEMA, DELEGATE_CODE_SCHEMA, ELEVATE_UI_SCHEMA, OPTIMIZE_SCHEMA, REPLY_SCHEMA, TRY_FIX_SCHEMA,
+)
 from .sandbox import (
     check_file_scope_and_locks,
     compute_sandbox_changeset,
@@ -62,113 +65,6 @@ from .supervision import run_supervised_rounds
 from .visual_probe import NoPreviewEntry, capture_visual_reality
 from .worker import finish_job, read_recent_run_events, spawn_detached_job
 
-
-AUDIT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "verdict": {"type": "string", "enum": ["pass", "needs_revision", "blocking_issues"]},
-        "summary": {"type": "string"},
-        "findings": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "severity": {"type": "string", "enum": ["P0", "P1", "P2"]},
-                    "location": {"type": "string"},
-                    "issue": {"type": "string"},
-                    "suggestion": {"type": "string"},
-                },
-                "required": ["severity", "location", "issue", "suggestion"],
-                "additionalProperties": False,
-            },
-        },
-        "verified_files": {"type": "array", "items": {"type": "string"}},
-        "next_step": {"type": "string"},
-    },
-    "required": ["verdict", "summary", "findings", "verified_files", "next_step"],
-    "additionalProperties": False,
-}
-
-OPTIMIZE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "diagnosis": {"type": "string"},
-        "recommended_approach": {"type": "string"},
-        "proposals": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "title": {"type": "string"},
-                    "rationale": {"type": "string"},
-                    "concrete_changes": {"type": "string"},
-                    "tradeoff": {"type": "string"},
-                },
-                "required": ["title", "rationale", "concrete_changes", "tradeoff"],
-                "additionalProperties": False,
-            },
-        },
-        "referenced_files": {"type": "array", "items": {"type": "string"}},
-        "ready_to_apply_steps": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["diagnosis", "recommended_approach", "proposals", "referenced_files", "ready_to_apply_steps"],
-    "additionalProperties": False,
-}
-
-REPLY_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "resolution_status": {
-            "type": "string",
-            "enum": ["resolved", "needs_followup", "disagree_with_reason"],
-        },
-        "reply": {"type": "string"},
-        "remaining_items": {"type": "array", "items": {"type": "string"}},
-        "verified_files": {"type": "array", "items": {"type": "string"}},
-        "next_step": {"type": "string"},
-    },
-    "required": ["resolution_status", "reply", "remaining_items", "verified_files", "next_step"],
-    "additionalProperties": False,
-}
-
-TRY_FIX_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "summary": {"type": "string"},
-        "changes_made": {"type": "array", "items": {"type": "string"}},
-        "checks_run": {"type": "array", "items": {"type": "string"}},
-        "caveats": {"type": "string"},
-    },
-    "required": ["summary", "changes_made", "checks_run", "caveats"],
-    "additionalProperties": False,
-}
-
-DELEGATE_CODE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "summary": {"type": "string"},
-        "changes_made": {"type": "array", "items": {"type": "string"}},
-        "tests_added_or_run": {"type": "array", "items": {"type": "string"}},
-        "assumptions": {"type": "array", "items": {"type": "string"}},
-        "pushback": {"type": "string"},
-        "caveats": {"type": "string"},
-    },
-    "required": ["summary", "changes_made", "tests_added_or_run", "assumptions", "pushback", "caveats"],
-    "additionalProperties": False,
-}
-
-ELEVATE_UI_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "ux_diagnosis": {"type": "array", "items": {"type": "string"}},
-        "elevation_summary": {"type": "string"},
-        "changes_made": {"type": "array", "items": {"type": "string"}},
-        "backend_coop_requests": {"type": "array", "items": {"type": "string"}},
-        "caveats": {"type": "string"},
-    },
-    "required": ["ux_diagnosis", "elevation_summary", "changes_made", "backend_coop_requests", "caveats"],
-    "additionalProperties": False,
-}
 
 _UI_ELEVATE_RUBRIC = (
     "【UI/UX 与文案体验重塑硬标尺（ui-ux-standard · 克制与高可用）】\n"
@@ -1694,66 +1590,7 @@ class BridgeService:
         errors.sort(key=lambda item: order_idx[item["runtime"]])
         status = "failed" if not panelists else "partial" if errors else "completed"
 
-        file_counter: Counter[str] = Counter()
-        file_by_runtime: dict[str, list[str]] = {}
-        verdicts: dict[str, str] = {}
-        severity_counts: dict[str, dict[str, int]] = {}
-        recommended_approaches: dict[str, str] = {}
-
-        for p in panelists:
-            rt = str(p.get("audited_by") or p.get("optimized_by") or "")
-            engine_files: set[str] = set()
-            if mode == "audit":
-                rep = p.get("report") or {}
-                verdicts[rt] = str(rep.get("verdict") or "unknown")
-                sev = {"P0": 0, "P1": 0, "P2": 0}
-                for f in rep.get("findings") or []:
-                    if isinstance(f, dict):
-                        s_key = str(f.get("severity") or "")
-                        if s_key in sev:
-                            sev[s_key] += 1
-                        loc = str(f.get("location") or "").split(":")[0].strip()
-                        if loc:
-                            engine_files.add(loc)
-                if not engine_files:
-                    for vf in rep.get("verified_files") or []:
-                        if isinstance(vf, str) and vf.strip():
-                            engine_files.add(vf.strip())
-                severity_counts[rt] = sev
-            else:
-                opt = p.get("optimization") or {}
-                recommended_approaches[rt] = str(opt.get("recommended_approach") or "")
-                for rf in opt.get("referenced_files") or []:
-                    if isinstance(rf, str) and rf.strip():
-                        engine_files.add(rf.strip())
-            for ef in engine_files:
-                file_counter[ef] += 1
-                file_by_runtime.setdefault(ef, []).append(rt)
-
-        consensus_hotspots = [f for f, cnt in file_counter.most_common(10) if cnt >= 2]
-        divergent_hotspots = (
-            [{"file": f, "flagged_only_by": file_by_runtime[f][0]} for f, cnt in file_counter.most_common(10) if cnt == 1]
-            if len(panelists) >= 2 else []
-        )
-        verdict_set = set(verdicts.values())
-        verdict_agreement = (
-            "single" if len(verdicts) == 1 else ("unanimous" if len(verdict_set) == 1 else "split")
-        ) if verdicts else None
-
-        synthesis = {
-            "mode": mode,
-            "depth": norm_depth,
-            "requested_runtimes": targets,
-            "succeeded_runtimes": [str(p.get("audited_by") or p.get("optimized_by")) for p in panelists],
-            "failed_runtimes": errors,
-            "verdicts_by_runtime": verdicts if mode == "audit" else None,
-            "verdict_agreement": verdict_agreement,
-            "severity_by_runtime": severity_counts if mode == "audit" else None,
-            "recommended_by_runtime": recommended_approaches if mode == "optimize" else None,
-            "consensus_hotspot_files": consensus_hotspots,
-            "divergent_hotspot_files": divergent_hotspots,
-        }
-
+        synthesis = synthesize_panel(panelists, errors, mode=mode, norm_depth=norm_depth, targets=targets)
         safe_task, _ = redact_secrets(task)
         panel_summary = (
             f"多引擎并发{('盲审' if mode == 'audit' else '方案会诊')}：成功 {len(panelists)}/{len(targets)} "
