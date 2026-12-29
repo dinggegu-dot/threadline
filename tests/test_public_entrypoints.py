@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from test_v5_supervised_delegation import _ScriptedSandboxDriver
 from threadline import cli, __version__
 from threadline.config import BridgePaths
-from threadline.mcp_server import McpSession, _tool_text
+from threadline.mcp_server import MAX_JSON_DEPTH, McpSession, _tool_text
 from threadline.service import BridgeService
 from threadline.tools import invoke_tool, TOOLS_BY_NAME
 
@@ -238,6 +238,20 @@ class ProcessTests(unittest.TestCase):
         replies = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual([r["error"]["code"] for r in replies[:-1]], [-32700] * 4)
         self.assertEqual(replies[-1]["result"], {})
+
+    def test_stdio_depth_limit_counts_containers_and_recovers_from_invalid_keys(self):
+        def ping(depth):
+            payload = '[' * (depth - 2) + '1' + ']' * (depth - 2)
+            return '{"jsonrpc":"2.0","id":5,"method":"ping","params":{"doc":' + payload + '}}'
+
+        inputs = [ping(MAX_JSON_DEPTH), ping(MAX_JSON_DEPTH + 1), r'{"\udfff":0}',
+                  '{"meta":[1e1000]}', ping(2)]
+        result = self.run_cli("serve-mcp", stdin="\n".join(inputs) + "\n")
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([row.get("error", {}).get("code") for row in rows],
+                         [None, -32700, -32700, -32700, None])
+        self.assertEqual(rows[0], rows[-1])
+        self.assertEqual(rows[-1]["result"], {})
 
     def test_doctor_checks_isolation_and_never_opens_user_ledger(self):
         result = json.loads(self.run_cli("doctor", "--json").stdout)

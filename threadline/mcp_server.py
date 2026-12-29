@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
+import math
 import sqlite3
 import subprocess
+import sys
 from typing import Any
 
 from . import __version__, normalize_runtime
@@ -25,6 +26,24 @@ from .service import BridgeService
 
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MAX_JSON_DEPTH = 64
+
+
+def _validate_json(value: Any, depth: int = 0) -> None:
+    """统一各 Python 版本的输入边界，避免将整个请求再次序列化。"""
+    if isinstance(value, (dict, list)):
+        if depth >= MAX_JSON_DEPTH:
+            raise ValueError("JSON nesting too deep")
+        if isinstance(value, dict):
+            for key in value:
+                key.encode("utf-8")
+            value = value.values()
+        for child in value:
+            _validate_json(child, depth + 1)
+    elif isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Non-finite number")
 
 
 def _rpc_error(identifier: Any, code: int, message: str) -> dict[str, Any]:
@@ -145,8 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         try:
             req = json.loads(raw_line.decode("utf-8"))
-            # 过滤 JSON 转义的孤立代理项，避免单条非法输入中止整个 stdio 会话。
-            json.dumps(req, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            _validate_json(req)
         except (UnicodeError, ValueError, RecursionError):
             resp = _rpc_error(None, -32700, "Parse error")
         else:
