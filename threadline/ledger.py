@@ -523,7 +523,7 @@ class BridgeLedger:
         linked_workspaces: Iterable[Path] = (),
         target_state: str = "active",
     ) -> dict[str, Any]:
-        """按名称、轮次 ID 或 latest 定位链头，活跃工单存在歧义时要求显式选择。"""
+        """按名称、轮次 ID 或 latest 定位链头。多个可操作工单需显式选择。"""
         ident = str(identifier or "latest").strip()
         latest = not ident or ident.lower() == "latest"
         applied = target_state == "applied"
@@ -566,8 +566,6 @@ class BridgeLedger:
             for row in self._delegation_head_rows(conn, project_keys, is_authorized):
                 if (not latest and row["task_slug"].lower() != ident.lower()) or not eligible(row):
                     continue
-                if latest and applied:
-                    return self._load_delegation(conn, row["id"])
                 count += 1
                 if not latest and count > 1:
                     raise ValueError(f"存在同名工单 {ident!r}，请传入明确的 exchange_id")
@@ -581,6 +579,10 @@ class BridgeLedger:
                     f"{row['task_slug'] or row['id']}（ID={row['id']}, status={row['status']}, round={row['round_index']}）"
                     for row in matches
                 )
+                if applied:
+                    raise ValueError(
+                        f"当前项目组同时有 {count} 张工单可撤回。请传入明确的 exchange_id：{desc}"
+                    )
                 raise ValueError(
                     f"当前项目组同时存在 {count} 张活跃隔离施工单，为防止串单已拦截含糊 'latest'。"
                     f"请显式指定 task_slug 或 exchange_id：{desc}"

@@ -99,6 +99,23 @@ class ToolOutputTest(unittest.TestCase):
         self.assertTrue(excerpt.endswith("\n…\n</peer_context_evidence>"))
         self.assertEqual(excerpt.count("</peer_context_evidence>"), 1)
 
+    def test_long_undo_preserves_paths_and_totals_for_both_groups(self):
+        restored = [f"restored/{i:03d}-" + "a" * 190 for i in range(100)]
+        removed = [f"removed/{i:03d}-" + "b" * 190 for i in range(100)]
+        compact = self.compact({
+            "action": "undo", "exchange_id": "ex-000000000003", "undone": True,
+            "bundle_cleaned": True, "restored_files": restored, "removed_added_files": removed,
+        })
+        self.assertTrue(compact["undone"])
+        self.assertTrue(compact["bundle_cleaned"])
+        self.assertEqual(compact["exchange_id"], "ex-000000000003")
+        self.assertEqual(compact["path_counts"], {"restored_files": 100, "removed_added_files": 100})
+        for name, paths in (("restored_files", restored), ("removed_added_files", removed)):
+            prefix = compact[name]
+            self.assertTrue(prefix)
+            self.assertEqual(prefix, paths[:len(prefix)])
+            self.assertEqual(len(prefix) + compact["omitted_paths"][name], len(paths))
+
     def test_only_trimmed_diff_is_marked_incomplete(self):
         evidence = fence_untrusted_history("small diff")
         result = self.compact({"diff_evidence": evidence, "diff_incomplete": False, "other": "y" * 40000})

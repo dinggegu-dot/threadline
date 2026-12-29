@@ -25,7 +25,8 @@ _RECEIPT_FIELDS = (
 _ERROR_FIELDS = ("error", "message", "reason")
 _DETAIL_FIELDS = ("gate_report", "gate_evidence", "inbox_pulse")
 _PATH_FIELDS = ("conflicting_files", "forbidden_hits", "out_of_scope_hits", "unverified_files", "added", "modified", "deleted",
-                "main_drifted_files", "auto_merged", "changed_files", "applied_files", "deleted_files")
+                "main_drifted_files", "auto_merged", "changed_files", "applied_files", "deleted_files",
+                "restored_files", "removed_added_files")
 _ROW_IDENTITY = ("id", "exchange_id", "session_id", "job_id", "result_exchange_id", "task_slug", "status", "active", "pin")
 
 _JOB_ROW = ("job_id", "result_exchange_id", "task_slug", "status", "stage", "kind")
@@ -166,6 +167,7 @@ def _add_paths(out: _Compact, payload: dict[str, Any]) -> set[str]:
             omitted[key] = len(values) - len(encoded)
     if omitted:
         out.add("omitted_paths", omitted)
+        out.add("path_counts", {key: len(payload[key]) for key in groups})
         ident = payload.get("exchange_id")
         if payload.get("action") == "preview" and isinstance(ident, str) and re.fullmatch(r"ex-[0-9a-f]{12}", ident):
             out.add("review_hint", f"完整路径请在原工作区用 python3 -B -m threadline review {ident} 查看。"
@@ -206,7 +208,8 @@ def tool_text(payload: dict[str, Any]) -> str:
     _add_diff(out, payload)
     paths = _add_paths(out, payload)
 
-    handled = {*_RECEIPT_FIELDS, *_ERROR_FIELDS, *_ROW_FIELDS, *paths, "truncated", "diff_evidence", "diff_incomplete"}
+    handled = {*_RECEIPT_FIELDS, *_ERROR_FIELDS, *_ROW_FIELDS, *paths, "truncated",
+               "diff_evidence", "diff_incomplete", "omitted_paths", "path_counts"}
     for key in dict.fromkeys((*_DETAIL_FIELDS, *payload)):
         if key not in handled and key in payload:
             _add_field(out, key, payload[key])
