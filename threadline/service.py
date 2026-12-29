@@ -1691,7 +1691,7 @@ class BridgeService:
                     "action": "discard", "exchange_id": ex["id"], "worktree_path": wt_str, "discarded": True,
                 }, ws, linked, sandbox=wt_path)
 
-            if compute_worktree_changeset(wt_path, base_sha=base_sha)["digest"] != ex.get("worktree_digest"):
+            if not ex.get("worktree_digest"):
                 raise ValueError("隔离试改内容已变化，请重新核对")
             apply_res = apply_worktree_changeset(
                 repo_root,
@@ -1701,6 +1701,7 @@ class BridgeService:
                 exchange_id=ex["id"],
                 home=self.paths.home,
                 expected_worktree_digest=ex.get("worktree_digest") or "",
+                expected_file_modes=snap.get("file_modes"),
                 expected_main_dirty_digest=str(snap.get("main_dirty_digest") or ""),
                 force=force,
                 record_apply=lambda: self._mark_resolved(ex, "applied"),
@@ -1803,6 +1804,7 @@ class BridgeService:
             snapshot={
                 "base_sha": base_sha,
                 "main_dirty_digest": main_dirty_digest,
+                "file_modes": changeset["file_modes"],
                 "include_dirty": include_dirty,
             },
         )
@@ -2993,7 +2995,7 @@ class BridgeService:
             if find_git_root(Path(head["workspace"])) != repo_root:
                 raise ValueError("拒绝将试改写入不同的关联仓库")
             snap = head.get("snapshot") or {}
-            if compute_worktree_changeset(sb_root, base_sha=str(snap.get("base_sha") or "HEAD"))["digest"] != head.get("worktree_digest"):
+            if not head.get("worktree_digest"):
                 raise ValueError("隔离试改内容已变化，请重新核对")
             apply_res = apply_worktree_changeset(
                 repo_root,
@@ -3003,6 +3005,7 @@ class BridgeService:
                 exchange_id=head["id"],
                 home=self.paths.home,
                 expected_worktree_digest=head.get("worktree_digest") or "",
+                expected_file_modes=snap.get("file_modes"),
                 expected_main_dirty_digest=str(snap.get("main_dirty_digest") or ""),
                 force=force,
                 record_apply=lambda: self._mark_resolved(head, "applied"),

@@ -681,6 +681,7 @@ def compute_worktree_changeset(
         raise RuntimeError(f"单次试改文件数超出上限（{len(unique)} > {max_changed_files}）")
 
     files: dict[str, str] = {}
+    file_modes: dict[str, int] = {}
     deleted: list[str] = []
     pairs: list[tuple[str, str]] = []
     for rel in unique:
@@ -705,6 +706,7 @@ def compute_worktree_changeset(
             raise RuntimeError(f"单文件超出体积上限：{rel}")
         sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
         files[rel] = sha
+        file_modes[rel] = stat.S_IMODE(st_mode)
         pairs.append((rel, sha))
 
     digest = hashlib.sha256(
@@ -722,6 +724,7 @@ def compute_worktree_changeset(
         "modified_or_added": sorted(files.keys()),
         "deleted": deleted,
         "file_hashes": files,
+        "file_modes": file_modes,
         "diff_excerpt": safe_patch[:8000] + ("\n...[patch 已截断]..." if len(safe_patch) > 8000 else ""),
     }
 
@@ -735,6 +738,7 @@ def apply_worktree_changeset(
     exchange_id: str,
     expected_main_dirty_digest: str = "",
     expected_worktree_digest: str = "",
+    expected_file_modes: dict[str, int] | None = None,
     home: Path | None = None,
     force: bool = False,
     record_apply: Callable[[], None] | None = None,
@@ -749,6 +753,8 @@ def apply_worktree_changeset(
     cs = compute_worktree_changeset(wt_root, base_sha=base_sha)
     if expected_worktree_digest and cs["digest"] != expected_worktree_digest:
         raise ValueError("隔离试改内容已变化，请重新核对")
+    if expected_file_modes is not None and expected_file_modes != cs["file_modes"]:
+        raise ValueError("隔离试改文件权限已变化，请重新核对")
     if not cs["modified_or_added"] and not cs["deleted"]:
         return {"applied": False, "reason": "worktree 中无任何有效文件变更", "changeset": cs}
 
@@ -786,7 +792,11 @@ def apply_worktree_changeset(
                 raise ValueError(f"原件不在 v4 补丁可恢复范围内，请改用带逐文件备份的派单：{rel}")
             if rel in applied_files:
                 src = checked_path(wt_root, rel)
-                files[rel] = (src, (dst if dst.exists() else src).stat().st_mode, cs["file_hashes"][rel])
+                # 旧工单只记录内容指纹。新增文件不从未经确认的当前副本取得执行权限。
+                mode = cs["file_modes"][rel] if expected_file_modes is not None else 0o600
+                if expected[rel] is not None:
+                    mode = stat.S_IMODE(dst.stat().st_mode)
+                files[rel] = (src, mode, cs["file_hashes"][rel])
             else:
                 files[rel] = (None, 0, None)
         main_diff = _git(repo_root, "diff", "--binary", "HEAD", check=True).stdout

@@ -521,6 +521,35 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual((self.ws / "added").read_text(), "new")
         self.assertTrue(self.act("undo", force=True)["undone"])
 
+    def test_legacy_both_apply_routes_bind_reviewed_modes_even_with_force(self):
+        self.ws = self.root / "repository"
+        _init_git_repo(self.ws)
+        ticket = self.svc.peer_try_in_worktree(self.ws, "add note", target_runtime="codex")
+        path = Path(ticket["worktree_path"]) / "note"
+        mode = path.stat().st_mode & 0o777
+        path.chmod(mode ^ 0o100)
+        with self.assertRaisesRegex(ValueError, "权限"):
+            self.act("apply", task_slug=ticket["exchange_id"], force=True)
+        with self.assertRaisesRegex(ValueError, "权限"):
+            self.svc.peer_try_in_worktree(self.ws, action="apply", exchange_id=ticket["exchange_id"], force=True)
+        self.assertFalse((self.ws / "note").exists())
+        path.chmod(mode)
+        self.assertTrue(self.act("apply", task_slug=ticket["exchange_id"])["applied"])
+        self.assertEqual((self.ws / "note").stat().st_mode & 0o777, mode)
+
+    def test_legacy_pre_upgrade_ticket_cannot_grant_execute_permission(self):
+        self.ws = self.root / "repository"
+        _init_git_repo(self.ws)
+        ticket = self.svc.peer_try_in_worktree(self.ws, "add note", target_runtime="codex")
+        ident = ticket["exchange_id"]
+        snap = self.svc.ledger.get(ident)["snapshot"]
+        snap.pop("file_modes", None)
+        with sqlite3.connect(self.paths.ledger_db) as db:
+            db.execute("UPDATE exchanges SET snapshot_json = ? WHERE id = ?", (json.dumps(snap), ident))
+        (Path(ticket["worktree_path"]) / "note").chmod(0o755)
+        self.assertTrue(self.act("apply", task_slug=ident)["applied"])
+        self.assertEqual((self.ws / "note").stat().st_mode & 0o777, 0o600)
+
     def test_legacy_rollback_is_retryable_without_accumulating_patch_files(self):
         self.ws = self.root / "repository"
         _init_git_repo(self.ws)
