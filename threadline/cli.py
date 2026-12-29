@@ -1,307 +1,255 @@
-"""Threadline v4 通用命令行入口：极速查状态、同步、分档审计/优化、增量续聊、并发会诊、全局共识、别名与试改闭环。"""
+"""Threadline 命令行。所有业务命令沿用 MCP 工具契约和服务默认值。"""
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
+import subprocess
+import sys
 
-from . import VALID_DEPTHS, VALID_OUTPUT_MODES, normalize_runtime
-from .config import BridgePaths
+from . import VALID_DEPTHS, VALID_OUTPUT_MODES, __version__, normalize_runtime
+from .config import BridgePaths, redact_secrets
+from .drivers import DriverInvocationError
+from .tools import invoke_tool, operation_failed
 from .mcp_server import main as mcp_main
 from .service import BridgeService
 
 
-def _print_json(data: object) -> None:
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+COMMANDS = {
+    "status": "bridge_status", "sync": "peer_sync_context", "audit": "peer_audit",
+    "optimize": "peer_optimize", "reply": "peer_reply", "panel": "peer_panel",
+    "try-worktree": "peer_try_in_worktree", "pin": "peer_pin_memory", "send": "peer_send_message",
+    "link": "peer_link_workspaces", "search": "peer_search_history", "jobs": "peer_jobs",
+    "delegate": "peer_delegate", "iterate": "peer_iterate", "apply": "peer_apply", "elevate": "peer_elevate",
+}
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="threadline",
-        description="Threadline v4 — 100× 极速多软件通用原生直连协同总线",
+        description="在本机连接编程助手，隔离试改，确认后再合入。",
+        epilog="从这里开始  python3 -B -m threadline demo",
+        allow_abbrev=False,
     )
-    parser.add_argument("--runtime", default="antigravity", help="当前宿主视角（默认 antigravity，支持 codex / claude_code / deepseek 等）")
-    parser.add_argument("--state-dir", default=None, help="可选，覆盖共享账本目录")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--runtime", dest="host_runtime", default="antigravity", help="当前宿主视角（默认 antigravity，支持 codex / claude_code / deepseek 等）")
+    parser.add_argument("--state-dir", help="可选，覆盖共享账本目录")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_status = sub.add_parser("status", help="查看全部已接入软件状态、模型、别名、关联目录及最新进度")
-    p_status.add_argument("--workspace", default=".", help="目标项目目录或已注册短别名")
-    p_status.add_argument("--verbose", action="store_true")
-    p_status.add_argument("--refresh", action="store_true", help="强制绕过探测缓存刷新模型与登录态")
+    demo = sub.add_parser("demo", help="离线演练一次隔离修改、预览、合入和撤回")
+    demo.add_argument("--conflict", action="store_true", help="演练同一行手改冲突，保留用户的编辑")
+    demo.add_argument("--json", action="store_true", help="输出机器可读的演练结果")
 
-    p_sync = sub.add_parser("sync", help="免前置交接词拉取单端或全网（--from all）最新进度、共识板与收件箱")
-    p_sync.add_argument("--workspace", default=".")
-    p_sync.add_argument("--from", dest="from_runtime", default=None, help="指定来源软件或 all")
-    p_sync.add_argument("--extra", action="append", default=[], help="附加只读路径（可重复）")
-    p_sync.add_argument("--turns", type=int, default=6)
+    p_status = sub.add_parser("status", help="查看全部已接入软件状态、模型、别名、关联目录及最新进度")
+    p_status.add_argument("--workspace", help="目标项目目录或已注册短别名")
+    p_status.add_argument("--verbose", action="store_true")
+    p_status.add_argument("--refresh", dest="force_refresh", action="store_true", help="强制绕过探测缓存刷新模型与登录态")
+
+    p_sync = sub.add_parser("sync", help="读取会话进度、置顶记录和收件箱")
+    p_sync.add_argument("--workspace")
+    p_sync.add_argument("--from", dest="from_runtime", help="指定来源软件或 all")
+    p_sync.add_argument("--extra", dest="extra_read_paths", action="append", help="附加只读路径（可重复）")
+    p_sync.add_argument("--turns", dest="max_turns", type=int)
+    p_sync.add_argument("--keep-unread", dest="mark_inbox_read", action="store_false", help="不把收件箱标为已读")
     p_sync.add_argument("--verbose", action="store_true")
 
     p_audit = sub.add_parser("audit", help="呼叫指定对端软件只读沙箱执行独立审计")
     p_audit.add_argument("task", help="审计请求描述")
-    p_audit.add_argument("--workspace", default=".")
-    p_audit.add_argument("--focus", action="append", default=[], help="重点文件/目录/截图路径")
-    p_audit.add_argument("--criteria", default="")
-    p_audit.add_argument("--target", default=None, help="目标软件（如 codex / antigravity / claude_code / deepseek）")
-    p_audit.add_argument("--model", default=None)
-    p_audit.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
-    p_audit.add_argument("--no-inline", action="store_true", help="禁用小文件切片预内联")
-    p_audit.add_argument("--timeout", type=int, default=180)
+    p_audit.add_argument("--workspace")
+    p_audit.add_argument("--focus", dest="focus_files", action="append", help="重点文件/目录/截图路径")
+    p_audit.add_argument("--criteria")
+    p_audit.add_argument("--target", dest="target_runtime", help="目标软件（如 codex / antigravity / claude_code / deepseek）")
+    p_audit.add_argument("--model")
+    p_audit.add_argument("--depth", choices=VALID_DEPTHS)
+    p_audit.add_argument("--no-inline", dest="inline_focus", action="store_false", help="禁用小文件切片预内联")
+    p_audit.add_argument("--timeout", dest="timeout_sec", type=int)
 
-    p_opt = sub.add_parser("optimize", help="不满意当前产出时，呼叫对端只读沙箱输出优化方案")
+    p_opt = sub.add_parser("optimize", help="请对端只读审阅并提出改进建议")
     p_opt.add_argument("task", help="优化目标描述")
-    p_opt.add_argument("--workspace", default=".")
-    p_opt.add_argument("--dissatisfaction", default="", help="当前不满意的具体点")
-    p_opt.add_argument("--focus", action="append", default=[], help="相关文件/目录/截图路径")
-    p_opt.add_argument("--target", default=None)
-    p_opt.add_argument("--model", default=None)
-    p_opt.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
-    p_opt.add_argument("--no-inline", action="store_true")
-    p_opt.add_argument("--timeout", type=int, default=180)
+    p_opt.add_argument("--workspace")
+    p_opt.add_argument("--mode", dest="output_mode", choices=VALID_OUTPUT_MODES)
+    p_opt.add_argument("--dissatisfaction", help="当前不满意的具体点")
+    p_opt.add_argument("--focus", dest="focus_files", action="append", help="相关文件/目录/截图路径")
+    p_opt.add_argument("--target", dest="target_runtime")
+    p_opt.add_argument("--model")
+    p_opt.add_argument("--depth", choices=VALID_DEPTHS)
+    p_opt.add_argument("--no-inline", dest="inline_focus", action="store_false")
+    p_opt.add_argument("--timeout", dest="timeout_sec", type=int)
 
     p_reply = sub.add_parser("reply", help="基于 exchange_id（支持 latest）与对端原会话进行纯增量多轮复核")
     p_reply.add_argument("exchange_id", help="上一轮账本 ID（ex-xxxx 或 latest）")
     p_reply.add_argument("message", help="本轮追问或修改说明")
-    p_reply.add_argument("--workspace", default=".")
-    p_reply.add_argument("--focus", action="append", default=[])
-    p_reply.add_argument("--target", default=None)
-    p_reply.add_argument("--model", default=None)
-    p_reply.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
-    p_reply.add_argument("--timeout", type=int, default=180)
+    p_reply.add_argument("--workspace")
+    p_reply.add_argument("--focus", dest="focus_files", action="append")
+    p_reply.add_argument("--target", dest="target_runtime")
+    p_reply.add_argument("--model")
+    p_reply.add_argument("--depth", choices=VALID_DEPTHS)
+    p_reply.add_argument("--timeout", dest="timeout_sec", type=int)
 
-    p_panel = sub.add_parser("panel", help="并发召集多个已就绪 AI 软件独立盲审或方案会诊")
+    p_panel = sub.add_parser("panel", help="请多个助手独立审阅同一份材料")
     p_panel.add_argument("task", help="会诊请求描述")
-    p_panel.add_argument("--workspace", default=".")
-    p_panel.add_argument("--mode", choices=("audit", "optimize"), default="audit")
-    p_panel.add_argument("--target", action="append", default=[], help="参会软件（可重复；不传则自动召集全部可用对端）")
-    p_panel.add_argument("--focus", action="append", default=[])
-    p_panel.add_argument("--criteria", default="")
-    p_panel.add_argument("--dissatisfaction", default="")
-    p_panel.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
-    p_panel.add_argument("--timeout", type=int, default=180)
+    p_panel.add_argument("--workspace")
+    p_panel.add_argument("--mode", choices=("audit", "optimize"))
+    p_panel.add_argument("--target", dest="target_runtimes", action="append", help="参会软件（可重复；不传则自动召集全部可用对端）")
+    p_panel.add_argument("--focus", dest="focus_files", action="append")
+    p_panel.add_argument("--criteria")
+    p_panel.add_argument("--dissatisfaction")
+    p_panel.add_argument("--depth", choices=VALID_DEPTHS)
+    p_panel.add_argument("--timeout", dest="timeout_sec", type=int)
 
-    p_wt = sub.add_parser("try-worktree", help="Dirty-Aware 隔离 Git Worktree 试改、安全合入或丢弃清理")
-    p_wt.add_argument("task", nargs="?", default="", help="试改任务描述（run 时必填）")
-    p_wt.add_argument("--action", choices=("run", "apply", "discard"), default="run")
-    p_wt.add_argument("--exchange", dest="exchange_id", default="")
-    p_wt.add_argument("--workspace", default=".")
-    p_wt.add_argument("--no-dirty", action="store_true", help="不带入主工作区未提交脏改动")
+    p_wt = sub.add_parser("try-worktree", help="兼容旧版 Git worktree 试改、合入和丢弃")
+    p_wt.add_argument("task", nargs="?", help="试改任务描述（run 时必填）")
+    p_wt.add_argument("--action", choices=("run", "apply", "discard"))
+    p_wt.add_argument("--exchange", dest="exchange_id")
+    p_wt.add_argument("--workspace")
+    p_wt.add_argument("--no-dirty", dest="include_dirty", action="store_false", help="不带入主工作区未提交脏改动")
     p_wt.add_argument("--force", action="store_true")
-    p_wt.add_argument("--keep-worktree", action="store_true")
-    p_wt.add_argument("--target", default=None)
-    p_wt.add_argument("--model", default=None)
-    p_wt.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
-    p_wt.add_argument("--timeout", type=int, default=240)
+    p_wt.add_argument("--keep-worktree", dest="cleanup", action="store_false")
+    p_wt.add_argument("--target", dest="target_runtime")
+    p_wt.add_argument("--model")
+    p_wt.add_argument("--depth", choices=VALID_DEPTHS)
+    p_wt.add_argument("--timeout", dest="timeout_sec", type=int)
 
     p_pin = sub.add_parser("pin", help="管理跨所有软件共享的项目/全局置顶硬约束与决策板")
-    p_pin.add_argument("--workspace", default=".")
-    p_pin.add_argument("--action", choices=("add", "upsert", "list", "remove"), default="list")
-    p_pin.add_argument("--scope", choices=("project", "global", "all"), default=None)
-    p_pin.add_argument("--category", choices=("constraint", "decision", "milestone", "note"), default="decision")
-    p_pin.add_argument("--key", default="")
-    p_pin.add_argument("--title", default="")
-    p_pin.add_argument("--content", default="")
-    p_pin.add_argument("--ttl-hours", type=float, default=0.0)
-    p_pin.add_argument("--id", dest="pin_id", default="")
+    p_pin.add_argument("--workspace")
+    p_pin.add_argument("--action", choices=("add", "upsert", "batch_upsert", "list", "remove"))
+    p_pin.add_argument("--items-json", dest="items", type=json.loads, help="batch_upsert 的 JSON 数组")
+    p_pin.add_argument("--scope", choices=("project", "global", "all"))
+    p_pin.add_argument("--category", choices=("constraint", "decision", "milestone", "note"))
+    p_pin.add_argument("--key")
+    p_pin.add_argument("--title")
+    p_pin.add_argument("--content")
+    p_pin.add_argument("--ttl-hours", type=float)
+    p_pin.add_argument("--id", dest="pin_id")
 
     p_msg = sub.add_parser("send", help="向指定软件或全体软件（*）投递跨端交接信箱消息")
     p_msg.add_argument("body", help="交接消息正文")
-    p_msg.add_argument("--workspace", default=".")
-    p_msg.add_argument("--to", dest="to_runtime", default="*")
-    p_msg.add_argument("--subject", default="")
-    p_msg.add_argument("--exchange", dest="exchange_id", default="")
-    p_msg.add_argument("--scope", choices=("project", "global"), default="project")
+    p_msg.add_argument("--workspace")
+    p_msg.add_argument("--to", dest="to_runtime")
+    p_msg.add_argument("--subject")
+    p_msg.add_argument("--exchange", dest="related_exchange_id")
+    p_msg.add_argument("--scope", choices=("project", "global"))
 
     p_link = sub.add_parser("link", help="绑定关联目录或管理项目短别名")
-    p_link.add_argument("--workspace", default=".")
-    p_link.add_argument("--action", choices=("link", "unlink", "list", "alias", "unalias", "aliases"), default="list")
-    p_link.add_argument("--peer-path", action="append", default=[], help="关联目录路径（可重复）")
-    p_link.add_argument("--alias", default="")
-    p_link.add_argument("--note", default="")
+    p_link.add_argument("--workspace")
+    p_link.add_argument("--action", choices=("link", "unlink", "list", "alias", "unalias", "aliases"))
+    p_link.add_argument("--peer-path", dest="linked_paths", action="append", help="关联目录路径（可重复）")
+    p_link.add_argument("--alias")
+    p_link.add_argument("--note")
 
     p_search = sub.add_parser("search", help="跨全部已接入 AI 软件、置顶共识与账本检索历史决定")
     p_search.add_argument("query", help="检索关键词")
-    p_search.add_argument("--workspace", default=".")
-    p_search.add_argument("--scope", default="all", help="all 或指定软件名")
-    p_search.add_argument("--limit", type=int, default=8)
+    p_search.add_argument("--workspace")
+    p_search.add_argument("--scope", dest="runtime", help="all 或指定软件名")
+    p_search.add_argument("--limit", type=int)
 
     p_jobs = sub.add_parser("jobs", help="查询异步后台跨端任务列表或单任务结果")
-    p_jobs.add_argument("--workspace", default=".")
-    p_jobs.add_argument("--action", choices=("list", "get"), default="list")
-    p_jobs.add_argument("--id", dest="job_id", default="")
-    p_jobs.add_argument("--wait", type=int, default=0)
+    p_jobs.add_argument("--workspace")
+    p_jobs.add_argument("--action", choices=("list", "get"))
+    p_jobs.add_argument("--id", dest="job_id")
+    p_jobs.add_argument("--limit", type=int)
+    p_jobs.add_argument("--wait", dest="wait_sec", type=int)
 
-    p_del = sub.add_parser("delegate", help="按《5+3 施工契约》在统一隔离区派单施工并执行自动实测监工")
+    p_del = sub.add_parser("delegate", help="委派对端在隔离区修改文件并验收")
     p_del.add_argument("goal", help="施工目标描述")
-    p_del.add_argument("--workspace", default=".")
-    p_del.add_argument("--slug", dest="task_slug", default="", help="可读短工单号")
-    p_del.add_argument("--non-goal", dest="non_goals", action="append", default=[])
-    p_del.add_argument("--touch", dest="touch_files", action="append", default=[])
-    p_del.add_argument("--reuse", dest="must_reuse", action="append", default=[])
-    p_del.add_argument("--forbid", dest="forbidden_files", action="append", default=[])
-    p_del.add_argument("--lock", dest="verbatim_locks", action="append", default=[])
-    p_del.add_argument("--verify", dest="verify_cmds", action="append", default=[])
-    p_del.add_argument("--case", dest="required_cases", action="append", default=[])
-    p_del.add_argument("--focus", dest="focus_files", action="append", default=[])
-    p_del.add_argument("--mode", dest="output_mode", choices=VALID_OUTPUT_MODES, default="code")
-    p_del.add_argument("--auto-fix", dest="auto_fix_rounds", type=int, default=2)
-    p_del.add_argument("--stack-on", default="")
+    p_del.add_argument("--workspace")
+    p_del.add_argument("--slug", dest="task_slug", help="可读短工单号")
+    p_del.add_argument("--non-goal", dest="non_goals", action="append")
+    p_del.add_argument("--touch", dest="touch_files", action="append")
+    p_del.add_argument("--reuse", dest="must_reuse", action="append")
+    p_del.add_argument("--forbid", dest="forbidden_files", action="append")
+    p_del.add_argument("--lock", dest="verbatim_locks", action="append")
+    p_del.add_argument("--verify", dest="verify_cmds", action="append")
+    p_del.add_argument("--case", dest="required_cases", action="append")
+    p_del.add_argument("--focus", dest="focus_files", action="append")
+    p_del.add_argument("--mode", dest="output_mode", choices=VALID_OUTPUT_MODES)
+    p_del.add_argument("--auto-fix", dest="auto_fix_rounds", type=int)
+    p_del.add_argument("--stack-on")
     p_del.add_argument("--allow-overlap", action="store_true")
-    p_del.add_argument("--no-dirty", action="store_true")
-    p_del.add_argument("--bg", action="store_true")
-    p_del.add_argument("--target", default=None)
-    p_del.add_argument("--model", default=None)
-    p_del.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
-    p_del.add_argument("--timeout", type=int, default=240)
+    p_del.add_argument("--no-dirty", dest="include_dirty", action="store_false")
+    p_del.add_argument("--bg", dest="background", action="store_true")
+    p_del.add_argument("--target", dest="target_runtime")
+    p_del.add_argument("--model")
+    p_del.add_argument("--depth", choices=VALID_DEPTHS)
+    p_del.add_argument("--timeout", dest="timeout_sec", type=int)
 
-    p_iter = sub.add_parser("iterate", help="在同一隔离区原会话继续可写返工或微调")
+    p_iter = sub.add_parser("iterate", help="在原隔离区继续修改并复验")
     p_iter.add_argument("feedback", help="返工或微调意见")
-    p_iter.add_argument("--workspace", default=".")
-    p_iter.add_argument("--slug", dest="task_slug", default="latest")
-    p_iter.add_argument("--verify", dest="verify_cmds", action="append", default=None)
-    p_iter.add_argument("--auto-fix", dest="auto_fix_rounds", type=int, default=1)
-    p_iter.add_argument("--auto-review", action="store_true")
-    p_iter.add_argument("--bg", action="store_true")
-    p_iter.add_argument("--model", default=None)
-    p_iter.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
-    p_iter.add_argument("--timeout", type=int, default=240)
+    p_iter.add_argument("--workspace")
+    p_iter.add_argument("--slug", dest="task_slug")
+    p_iter.add_argument("--verify", dest="verify_cmds", action="append")
+    p_iter.add_argument("--lock", dest="verbatim_locks", action="append")
+    p_iter.add_argument("--auto-fix", dest="auto_fix_rounds", type=int)
+    p_iter.add_argument("--auto-review", dest="is_auto_review", action="store_true")
+    p_iter.add_argument("--bg", dest="background", action="store_true")
+    p_iter.add_argument("--model")
+    p_iter.add_argument("--depth", choices=VALID_DEPTHS)
+    p_iter.add_argument("--timeout", dest="timeout_sec", type=int)
 
-    p_app = sub.add_parser("apply", help="列出、预追平合入、丢弃、一键撤回（undo）或清理缓存（gc）")
-    p_app.add_argument("--workspace", default=".")
-    p_app.add_argument("--action", choices=("list", "apply", "discard", "undo", "gc"), default="list")
-    p_app.add_argument("--slug", dest="task_slug", default="latest")
-    p_app.add_argument("--force", action="store_true")
-    p_app.add_argument("--keep-sandbox", action="store_true")
+    p_app = sub.add_parser("apply", help="查看工单、预览差异、合入、丢弃、撤回或清理",
+                           description="默认只列出工单。先 preview，核对冲突和差异，确认后再用 apply。")
+    p_app.add_argument("--workspace")
+    p_app.add_argument("--action", choices=("list", "preview", "apply", "discard", "undo", "gc"))
+    p_app.add_argument("--slug", dest="task_slug", help="工单名或精确 exchange_id")
+    p_app.add_argument("--review-token", help="上一次 preview 返回的 review_token，状态变化时停止合入")
+    p_app.add_argument("--verify-timeout", dest="verify_timeout_sec", type=int, help="复验超时秒数（15–300）")
+    p_app.add_argument("--force", action="store_true", help="允许覆盖后续手改。不能与 --review-token 一起用")
+    p_app.add_argument("--keep-sandbox", dest="cleanup", action="store_false")
 
-    p_elv = sub.add_parser("elevate", help="原地召唤主创引擎（默认 Antigravity）通过无头 Chrome 实拍真图重塑 UI/交互并按需前后端联调")
+    p_elv = sub.add_parser("elevate", help="在隔离区改进界面或文案，按需实拍和联调")
     p_elv.add_argument("complaint", help="用户当前任务与对界面/交互/文案的不满描述")
-    p_elv.add_argument("--workspace", default=".")
-    p_elv.add_argument("--slug", dest="task_slug", default="")
-    p_elv.add_argument("--entry", default="", help="预览入口（如 index.html 或启动命令）")
-    p_elv.add_argument("--frontend", dest="frontend_files", action="append", default=[])
-    p_elv.add_argument("--forbid", dest="forbidden_files", action="append", default=[])
-    p_elv.add_argument("--backend-notes", default="")
-    p_elv.add_argument("--verify", dest="verify_cmds", action="append", default=[])
-    p_elv.add_argument("--no-coop", action="store_true")
-    p_elv.add_argument("--no-visual", action="store_true")
-    p_elv.add_argument("--auto-fix", dest="auto_fix_rounds", type=int, default=2)
-    p_elv.add_argument("--no-dirty", action="store_true")
-    p_elv.add_argument("--bg", action="store_true")
-    p_elv.add_argument("--target", default=None)
-    p_elv.add_argument("--model", default=None)
-    p_elv.add_argument("--depth", choices=VALID_DEPTHS, default="standard")
-    p_elv.add_argument("--timeout", type=int, default=240)
+    p_elv.add_argument("--workspace")
+    p_elv.add_argument("--slug", dest="task_slug")
+    p_elv.add_argument("--entry", help="预览入口（如 index.html 或启动命令）")
+    p_elv.add_argument("--frontend", dest="frontend_files", action="append")
+    p_elv.add_argument("--forbid", dest="forbidden_files", action="append")
+    p_elv.add_argument("--backend-notes")
+    p_elv.add_argument("--verify", dest="verify_cmds", action="append")
+    p_elv.add_argument("--no-coop", dest="auto_coop", action="store_false")
+    p_elv.add_argument("--no-visual", dest="visual_check", action="store_false")
+    p_elv.add_argument("--auto-fix", dest="auto_fix_rounds", type=int)
+    p_elv.add_argument("--no-dirty", dest="include_dirty", action="store_false")
+    p_elv.add_argument("--bg", dest="background", action="store_true")
+    p_elv.add_argument("--target", dest="target_runtime")
+    p_elv.add_argument("--model")
+    p_elv.add_argument("--depth", choices=VALID_DEPTHS)
+    p_elv.add_argument("--timeout", dest="timeout_sec", type=int)
+
+    for command in (p_audit, p_opt, p_reply, p_panel, p_wt):
+        command.add_argument("--bg", dest="async_mode", action="store_true", help="提交后台运行，使用 jobs 查询")
 
     sub.add_parser("serve-mcp", help="以标准 MCP stdio 模式运行")
 
-    args = parser.parse_args(argv)
-    norm_rt = normalize_runtime(args.runtime)
-    if args.cmd == "serve-mcp":
-        mcp_argv = ["--runtime", norm_rt]
-        if args.state_dir:
-            mcp_argv.extend(["--state-dir", args.state_dir])
-        return mcp_main(mcp_argv)
+    for command in sub.choices.values():
+        command.allow_abbrev = False
+    return parser
 
-    paths = BridgePaths.detect(ledger_dir=args.state_dir)
-    svc = BridgeService(host_runtime=norm_rt, paths=paths)
-    ws = args.workspace
 
-    if args.cmd == "status":
-        _print_json(svc.bridge_status(ws, verbose=args.verbose, force_refresh=args.refresh))
-    elif args.cmd == "sync":
-        _print_json(svc.peer_sync_context(ws, from_runtime=args.from_runtime, extra_read_paths=args.extra, max_turns=args.turns, verbose=args.verbose))
-    elif args.cmd == "audit":
-        _print_json(svc.peer_audit(ws, args.task, focus_files=args.focus, criteria=args.criteria, target_runtime=args.target, model=args.model, depth=args.depth, inline_focus=not args.no_inline, timeout_sec=args.timeout))
-    elif args.cmd == "optimize":
-        _print_json(svc.peer_optimize(ws, args.task, dissatisfaction=args.dissatisfaction, focus_files=args.focus, target_runtime=args.target, model=args.model, depth=args.depth, inline_focus=not args.no_inline, timeout_sec=args.timeout))
-    elif args.cmd == "reply":
-        _print_json(svc.peer_reply(ws, args.exchange_id, args.message, focus_files=args.focus, target_runtime=args.target, model=args.model, depth=args.depth, timeout_sec=args.timeout))
-    elif args.cmd == "panel":
-        _print_json(svc.peer_panel(ws, args.task, mode=args.mode, target_runtimes=args.target or None, focus_files=args.focus, criteria=args.criteria, dissatisfaction=args.dissatisfaction, depth=args.depth, timeout_sec=args.timeout))
-    elif args.cmd == "try-worktree":
-        _print_json(svc.peer_try_in_worktree(ws, args.task, action=args.action, exchange_id=args.exchange_id, include_dirty=not args.no_dirty, force=args.force, cleanup=not args.keep_worktree, target_runtime=args.target, model=args.model, depth=args.depth, timeout_sec=args.timeout))
-    elif args.cmd == "pin":
-        _print_json(svc.peer_pin_memory(ws, action=args.action, title=args.title, content=args.content, category=args.category, scope=args.scope, key=args.key, ttl_hours=args.ttl_hours, pin_id=args.pin_id))
-    elif args.cmd == "send":
-        _print_json(svc.peer_send_message(ws, args.body, to_runtime=args.to_runtime, subject=args.subject, related_exchange_id=args.exchange_id, scope=args.scope))
-    elif args.cmd == "link":
-        _print_json(svc.peer_link_workspaces(ws, action=args.action, linked_paths=args.peer_path or None, alias=args.alias, note=args.note))
-    elif args.cmd == "search":
-        _print_json(svc.peer_search_history(ws, args.query, runtime=args.scope, limit=args.limit))
-    elif args.cmd == "jobs":
-        _print_json(svc.peer_jobs(ws, action=args.action, job_id=args.job_id, wait_sec=args.wait))
-    elif args.cmd == "delegate":
-        _print_json(
-            svc.peer_delegate(
-                ws,
-                args.goal,
-                task_slug=args.task_slug,
-                non_goals=args.non_goals,
-                touch_files=args.touch_files,
-                must_reuse=args.must_reuse,
-                forbidden_files=args.forbidden_files,
-                verbatim_locks=args.verbatim_locks,
-                verify_cmds=args.verify_cmds,
-                required_cases=args.required_cases,
-                focus_files=args.focus_files,
-                output_mode=args.output_mode,
-                auto_fix_rounds=args.auto_fix_rounds,
-                stack_on=args.stack_on,
-                allow_overlap=args.allow_overlap,
-                include_dirty=not args.no_dirty,
-                background=args.bg,
-                target_runtime=args.target,
-                model=args.model,
-                depth=args.depth,
-                timeout_sec=args.timeout,
-            )
-        )
-    elif args.cmd == "iterate":
-        _print_json(
-            svc.peer_iterate(
-                ws,
-                args.feedback,
-                task_slug=args.task_slug,
-                verify_cmds=args.verify_cmds,
-                auto_fix_rounds=args.auto_fix_rounds,
-                is_auto_review=args.auto_review,
-                background=args.bg,
-                model=args.model,
-                depth=args.depth,
-                timeout_sec=args.timeout,
-            )
-        )
-    elif args.cmd == "apply":
-        _print_json(
-            svc.peer_apply(
-                ws,
-                action=args.action,
-                task_slug=args.task_slug,
-                force=args.force,
-                cleanup=not args.keep_sandbox,
-            )
-        )
-    elif args.cmd == "elevate":
-        _print_json(
-            svc.peer_elevate(
-                ws,
-                args.complaint,
-                task_slug=args.task_slug,
-                entry=args.entry,
-                frontend_files=args.frontend_files,
-                forbidden_files=args.forbidden_files,
-                backend_notes=args.backend_notes,
-                verify_cmds=args.verify_cmds,
-                auto_coop=not args.no_coop,
-                auto_fix_rounds=args.auto_fix_rounds,
-                visual_check=not args.no_visual,
-                include_dirty=not args.no_dirty,
-                background=args.bg,
-                target_runtime=args.target,
-                model=args.model,
-                depth=args.depth,
-                timeout_sec=args.timeout,
-            )
-        )
-    return 0
+def main(argv: list[str] | None = None) -> int:
+    args = vars(build_parser().parse_args(argv))
+    cmd = args.pop("cmd")
+    state = args.pop("state_dir")
+    host = args.pop("host_runtime")
+    try:
+        if cmd == "demo":
+            from .demo import render_demo, run_demo
+            report = run_demo(conflict=args["conflict"])
+            print(json.dumps(report, ensure_ascii=False) if args["json"] else render_demo(report))
+            return 0
+        runtime = normalize_runtime(host)
+        if cmd == "serve-mcp":
+            return mcp_main(["--runtime", runtime] + (["--state-dir", state] if state else []))
+
+        service = BridgeService(host_runtime=runtime, paths=BridgePaths.detect(ledger_dir=state))
+        payload = invoke_tool(service, COMMANDS[cmd], {k: v for k, v in args.items() if v is not None})
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 1 if operation_failed(payload) or payload.get("status") == "needs_revision" else 0
+    except (KeyError, ValueError, TypeError, RuntimeError, OSError, OverflowError,
+            sqlite3.Error, subprocess.SubprocessError) as exc:
+        code = exc.code if isinstance(exc, DriverInvocationError) else type(exc).__name__
+        error = {"error": code, "message": redact_secrets(str(exc))[0]}
+        print(json.dumps(error, ensure_ascii=False), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
