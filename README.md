@@ -61,6 +61,8 @@ python3 -B -m threadline review --workspace /path/to/project
 python3 -B -m threadline review fix-total --workspace /path/to/project
 ```
 
+忘记工单名时，可以按之前讨论过的关键词找回 ID。比如 `python3 -B -m threadline search 'old_flag' --workspace /path/to/project` 会按原样匹配下划线，并区分命中的是会话、置顶约定还是工单。[查询范围与返回字段](docs/WORKFLOWS.md#按关键词找回工单)
+
 ## 什么时候适合用
 
 - **跨窗口接着做。** 切换助手后，用 `peer_sync_context` 查上轮决定、在途工单和未读消息。需要回到原对话时，用 `peer_reply` 追问。

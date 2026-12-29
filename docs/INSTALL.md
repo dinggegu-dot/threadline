@@ -18,6 +18,10 @@ python3 -B scripts/install_local_mcp.py --host codex
 | `claude_code` | 已有 `~/.claude.json` 或 `~/.claude/` | `~/.claude.json`，已有 `~/.claude/` 时也更新 `~/.claude/CLAUDE.md` |
 | `deepseek` | 已有桌面补丁文件 | `~/.dsh/profiles/desktop/cordis.patch.yml` |
 
+四个宿主都用 [Python 隔离模式](https://docs.python.org/3/using/cmdline.html#cmdoption-I)和源码目录里的 [serve_mcp.py](../scripts/serve_mcp.py) 启动服务。即使用户项目也叫 `threadline`，服务仍从登记的源码启动，默认工作目录保持为宿主传入的项目。此处只控制 Python 模块的加载。实际修改文件仍由项目范围与 macOS 沙箱约束。
+
+从 5.1 升级时，重新预览并更新已连接的宿主即可采用新入口。若回退到不含该脚本的旧版本，请先停用相应服务，核对并恢复此前的服务登记，再重启宿主。保留备份之后新增的其他配置以及本机账本。
+
 ## 预检、备份和恢复
 
 预览和安装使用同一套配置解析和计划。预览只读取所选宿主，并省略配置内容。安装先解析所有选中的配置，再逐文件原子替换。若检查因无效配置、链接或不受支持的结构中止，请按报错路径核对文件，再重新执行预览。安装器处理独立的 Codex 服务表及其 `env` 表。若以行内表、点分键或其他受管子表声明服务，请先在 Codex 配置里核对并迁移该项。DeepSeek 桌面补丁支持常用的块列表和映射。多行值、YAML 锚点等复杂结构会中止安装。

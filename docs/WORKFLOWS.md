@@ -101,9 +101,21 @@ peer_apply(
 | 为一组项目共享决定 | 用 `peer_link_workspaces` 建立关联，再用 `peer_pin_memory` 更新记录。先确认这些目录可以共享历史和上下文 |
 | 脚本判断结果 | 被阻断的预览是正常查询。写回被拒、派单需要返工或全部审阅者失败时，CLI 非零退出，MCP 的 `isError` 为真。后台需再查 `peer_jobs` |
 
-### 从 5.1 升级
+## 按关键词找回工单
 
-重启对应宿主，核对 MCP 初始化版本为 `5.2.0`，`peer_apply` 的参数包含 `preview` 与 `review_token`。已经加载的旧进程不会自动更新。旧调用方可以继续无确认值合入，这种调用不提供预览版本绑定。优先更新安装器维护的协作规则。
+只记得改过 `old_flag` 时，可以运行下面的命令。也可在宿主里调用 `peer_search_history(query="old_flag", runtime="codex", limit=3)`。
+
+```bash
+python3 -B -m threadline search 'old_flag' --workspace /path/to/project --scope codex --limit 3
+```
+
+- 在 `exchange_hits` 找到 ID。看 `matched_field` 区分工单名、要求、反馈、摘要或回复。回复正文不在检索结果里展开。对隔离工单，复制 `id` 给 `review` 查看当前状态。
+- `pin_hits` 只包含当前可见且未过期的置顶约定。`_` 和 `%` 按普通字符匹配。项目组账本和置顶先按条件与可见范围过滤，再对每一类应用上限，各最多 5 条。
+- `--scope` 只筛选 `session_hits` 的来源。每个运行时最多检查 20 个近期会话，每个会话最多返回 2 段相关摘录。文件类会话按适配器读取尾部或最近几轮。空结果不能排除更早对话里有这段文字。`search_scope` 说明本次查询的数量限制。
+
+## 从 5.1 升级
+
+按[安装说明](INSTALL.md)预览并更新对应宿主，再重启宿主，核对 MCP 初始化版本为 `5.2.0`，`peer_apply` 的参数包含 `preview` 与 `review_token`。已经加载的旧进程不会自动更新。旧调用方可以继续无确认值合入，这种调用不提供预览版本绑定。
 
 5.1 生成的撤回包可按当时的写入规则推断原有文件权限。若旧包包含新增文件，权限无法可靠推断，默认撤回会停止。先核对并备份变更。旧 `peer_try_in_worktree` 只有 Git 回退补丁，不提供绑定预览或逐文件自动撤回。
 

@@ -49,6 +49,8 @@ python3 -B -m threadline apply --action preview --slug fix-total --workspace /pa
 
 The last command prints JSON. A blocked preview is a successful query with `can_apply=false`. A refused write or a failed verification returns a nonzero exit code. The token is a version check and does not grant permission. Legacy clients can still apply without a token. Files are replaced individually, with compensation for caught errors. A crash or power loss may require manual recovery.
 
+If you forget an ID, try `python3 -B -m threadline search 'old_flag' --workspace /path/to/project`. The search treats underscores and percent signs literally. Results cover matching exchanges, active pins and recent sessions. It checks up to 20 sessions per runtime and uses bounded excerpts for file-based histories. Each exchange includes its ID and the field that matched.
+
 ## Verify a checkout
 
 ```bash

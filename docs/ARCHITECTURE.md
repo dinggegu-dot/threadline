@@ -29,15 +29,20 @@ flowchart LR
 | 对端选择、会话和模型输出格式 | [service.py](../threadline/service.py)、[drivers.py](../threadline/drivers.py)、[readers.py](../threadline/readers.py)、[response_schemas.py](../threadline/response_schemas.py) | [多端替身](../tests/test_universal_mesh.py) |
 | 实际送出的代码与行号 | [git_truth.py](../threadline/git_truth.py)、[ast_slicer.py](../threadline/ast_slicer.py)、[evidence.py](../threadline/evidence.py)、[panel.py](../threadline/panel.py) | [证据核对](../tests/test_evidence.py) |
 | 历史、在途任务与队列 | [ledger.py](../threadline/ledger.py)、[pending.py](../threadline/pending.py)、[worker.py](../threadline/worker.py) | [历史](../tests/test_delegation_history.py)、[并行](../tests/test_pending.py)、[终态](../tests/test_outcomes.py) |
+| 数据库升级与关键词检索 | [ledger_schema.py](../threadline/ledger_schema.py)、[history_match.py](../threadline/history_match.py)、[readers.py](../threadline/readers.py) | [多宿主启动](../tests/test_ledger_open.py)、[字面检索](../tests/test_history_search.py) |
 | 隔离、允许范围与验收 | [sandbox.py](../threadline/sandbox.py)、[file_clone.py](../threadline/file_clone.py)、[scope.py](../threadline/scope.py)、[supervision.py](../threadline/supervision.py) | [复制](../tests/test_file_clone.py)、[范围](../tests/test_scope.py)、[派单](../tests/test_v5_supervised_delegation.py) |
 | 预览、写回与撤回 | [merge_plan.py](../threadline/merge_plan.py)、[review_view.py](../threadline/review_view.py)、[file_transaction.py](../threadline/file_transaction.py)、[file_metadata.py](../threadline/file_metadata.py) | [预览和故障注入](../tests/test_review.py)、[存储](../tests/test_storage_bounds.py) |
-| 宿主安装 | [安装入口](../scripts/install_local_mcp.py)、[TOML](../scripts/install_toml.py)、[文件操作](../scripts/install_files.py) | [临时 HOME](../tests/test_install_plan.py) |
+| 宿主安装 | [安装入口](../scripts/install_local_mcp.py)、[TOML](../scripts/install_toml.py)、[文件操作](../scripts/install_files.py)、[启动入口](../scripts/serve_mcp.py) | [临时 HOME](../tests/test_install_plan.py)、[四端启动](../tests/test_host_startup.py) |
 
 ## 工单与进程
 
 `job_id` 标识后台执行，`exchange_id` 标识账本里的一次交流或一轮结果，`task_slug` 是方便人阅读的名字。查询以项目键和隔离路径识别同一条工单，按时间、轮次和 ID 排序，复核记录所在工作区。早期 ID 可找到同一工单的最新结果。一次查询使用同一 SQLite 读快照。
 
-`exchanges` 上的两个部分索引分别服务于项目时间顺序和精确工单路径查询。列表先取轻量字段，只为选中的结果读详情。索引会占用空间，见[复现实测](VALIDATION-5.2.md)。批量置顶会先检查所有输入，再用一次事务更新。已有账本第一次连接会执行兼容建表、补列、索引和历史缺失键回填。
+`exchanges` 上的两个部分索引分别服务于项目时间顺序和精确工单路径查询。列表先取轻量字段，只为选中的结果读详情。索引会占用空间，见[复现实测](VALIDATION-5.2.md)。批量置顶会先检查所有输入，再用一次事务更新。
+
+建表、补列、索引、历史缺失键回填与 SQLite 的 `user_version` 在同一个事务中提交。5.1 账本的版本号为 0，本版为 1。多宿主同时升级时，取得写锁后重新确认版本。当前结构的账本允许其他进程在写入时打开读取。遇到更高版本，停止升级。今后调整结构时需要同步递增 `SCHEMA_REVISION`。
+
+关键词查询按字面匹配。对每个候选检查工作区授权，命中数达到上限后结束。新写入的回复会记录一个标志，指示 SQLite 的 ASCII 小写转换能否得到同样的 Unicode 折叠结果。旧记录及含特殊大小写的回复走 Python 比较。引号、反斜杠和换行等需要转义的查询会核对解码后的文本。旧的 `ledger_fts` 表保留，5.2 停止向它重复写回复，检索无需这张表。关键词没有命中时可能扫描全项目的账本记录。
 
 同一个状态目录中的新派单先登记工单名和声明的文件范围。登记时短暂持有运行目录锁，运行期间只保留本次记录上的文件锁。异常退出时，操作系统释放锁，下一次登记回收残留项。异步任务入队和实际执行分别检查。没有声明范围或明确允许重叠的任务，仍需在合入时处理冲突。
 
@@ -59,7 +64,7 @@ flowchart LR
 - 预览最多展示 6,000 个字符。非 UTF-8、二进制、超过 128 KiB 的文件只列文件名。脱敏和截断均会设置 `diff_incomplete`。MCP 工具文本限 32 KiB UTF-8，超限先保留 ID、判定、清理状态和可继续查找的摘要。CLI 的 JSON 输出没有这一层传输裁剪。
 - 预览确认只覆盖已记录的输入。外部服务状态、只读依赖、未扫描文件和用户授权不能靠指纹证明。`force` 不能与确认值同时使用。
 - 对既有文件保留主目录的权限。遇到不支持的文件所有者、硬链接、ACL 或扩展属性时拒绝替换。5.1 兼容边界见[使用示例](WORKFLOWS.md)。
-- 本机服务采用 [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 和 [工具调用](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)。协议输出只写 stdout。宿主可协商 `2025-11-25`、`2025-06-18`、`2025-03-26` 和 `2024-11-05`。版本清单跟随本仓代码。
+- 本机服务采用 [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 和 [工具调用](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)。协议输出只写 stdout。输入允许最多 64 层 JSON 对象或数组，超限、孤立代理项和非有限数均返回解析错误，后续请求可以继续。宿主可协商 `2025-11-25`、`2025-06-18`、`2025-03-26` 和 `2024-11-05`。版本清单跟随本仓代码。
 
 ## 适配器能力
 
