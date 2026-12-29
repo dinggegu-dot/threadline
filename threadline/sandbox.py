@@ -28,7 +28,8 @@ from .file_transaction import (RecoveryRequired, checked_path, commit_files, fil
 from .config import (FORBIDDEN_HOME_SUBPATHS, atomic_write_private_json, is_forbidden_path,
                      owner_home, redact_secrets, validate_workspace)
 from .merge_plan import MergePlan, build_plan, prepared_sources, verification_overlay
-from .git_truth import _git, create_isolated_worktree, find_git_root, remove_isolated_worktree
+from .git_commands import git as _git
+from .git_truth import create_isolated_worktree, find_git_root, remove_isolated_worktree
 
 
 SANDBOX_META_FILENAME = ".threadline-sandbox.json"
@@ -418,7 +419,7 @@ def compute_sandbox_changeset(
 
     candidates: list[str] = []
     if kind == "git_worktree":
-        diff_names = _git(root, "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--no-renames", base_sha)
+        diff_names = _git(root, "diff", "--name-status", "-z", "--no-renames", base_sha)
         if diff_names.returncode != 0:
             raise RuntimeError("无法相对隔离基线提交计算变更集")
         toks = diff_names.stdout.split(b"\0")
@@ -430,7 +431,7 @@ def compute_sandbox_changeset(
                 rel = p_tok.decode("utf-8", errors="strict")
                 if rel and not _is_internal_or_hydrated(rel, hydrated_rels):
                     candidates.append(rel)
-        others = _git(root, "--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z")
+        others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
         if others.returncode != 0:
             raise RuntimeError("无法核对未跟踪文件")
         untracked = others.stdout.split(b"\0")
@@ -508,7 +509,7 @@ def compute_sandbox_changeset(
     if not max_diff_chars:
         pass
     elif kind == "git_worktree":
-        p_res = _git(root, "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv", "-U3", base_sha)
+        p_res = _git(root, "diff", "-U3", base_sha)
         if p_res.returncode == 0 and p_res.stdout:
             diff_chunks.append(p_res.stdout.decode("utf-8", errors="replace"))
         for rel in added:

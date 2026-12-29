@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 from typing import Any, Iterator
 
@@ -18,7 +17,7 @@ from .file_metadata import check_creation_metadata, check_replaceable
 from .file_transaction import (
     RecoveryRequired, checked_path, commit_files, file_hash, remove_empty_dirs, replace_file,
 )
-from .git_truth import _git
+from .git_commands import git as _git
 
 
 def _digest(value: bytes | None) -> str | None:
@@ -48,8 +47,7 @@ def _merge(base: bytes, proposed: bytes, main: bytes) -> bytes | None:
         paths = [Path(tmp) / name for name in ("sandbox", "base", "main")]
         for path, data in zip(paths, (proposed, base, main)):
             path.write_bytes(data)
-        proc = subprocess.run(["git", "merge-file", "-p", *paths], cwd=tmp,
-                              capture_output=True, timeout=10, check=False)
+        proc = _git(Path(tmp), "merge-file", "-p", *map(str, paths), timeout=10)
         return proc.stdout if proc.returncode == 0 else None
 
 

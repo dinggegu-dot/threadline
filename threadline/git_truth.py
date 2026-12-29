@@ -25,6 +25,7 @@ import tempfile
 from typing import Any, Callable, Iterable
 
 from .file_transaction import RecoveryRequired, checked_path, commit_files, file_hash, storage_lock
+from .git_commands import git as _git
 from .config import fast_git_root, is_forbidden_path, redact_secrets
 
 
@@ -38,17 +39,6 @@ _BINARY_SUFFIXES = frozenset({
     ".mp3", ".mp4", ".mov", ".wav", ".woff", ".woff2", ".ttf", ".otf",
     ".sqlite", ".db", ".pyc", ".pyo", ".so", ".dylib", ".dll", ".exe", ".bin", ".class", ".o", ".a",
 })
-
-
-def _git(repo: Path, *args: str, input_bytes: bytes | None = None, check: bool = False, timeout: int = 20) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(repo),
-        input=input_bytes,
-        capture_output=True,
-        check=check,
-        timeout=timeout,
-    )
 
 
 def find_git_root(path: Path) -> Path | None:
@@ -800,7 +790,7 @@ def apply_worktree_changeset(
         files = {}
         for rel, dst in targets.items():
             expected[rel] = file_hash(dst)
-            original = _git(wt_root, "show", f"{base_sha}:{rel}")
+            original = _git(wt_root, "cat-file", "blob", f"{base_sha}:{rel}")
             base_hash = hashlib.sha256(original.stdout).hexdigest() if not original.returncode else None
             if base_hash != expected[rel] and not force:
                 raise ValueError(f"试改基线与工作区不符：{rel}")
@@ -812,7 +802,7 @@ def apply_worktree_changeset(
                 files[rel] = (src, (dst if dst.exists() else src).stat().st_mode, cs["file_hashes"][rel])
             else:
                 files[rel] = (None, 0, None)
-        main_diff = _git(repo_root, "diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD", check=True).stdout
+        main_diff = _git(repo_root, "diff", "--binary", "HEAD", check=True).stdout
         scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=backups_dir))
         backup_file = None
         try:

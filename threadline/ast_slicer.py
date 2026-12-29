@@ -20,6 +20,7 @@ import sys
 from typing import Any, Iterable
 
 from .config import is_forbidden_path, redact_secrets
+from .git_commands import git
 
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -64,13 +65,7 @@ def parse_file_symbol_spec(raw: str) -> tuple[str, str]:
 def _git_changed_line_ranges(git_root: Path, rel_path: str) -> list[tuple[int, int]]:
     """通过 `git diff -U0 HEAD -- <rel_path>` 获取目标文件当前脏改动的精确新行号区间。"""
     try:
-        res = subprocess.run(
-            ["git", "diff", "-U0", "HEAD", "--", rel_path],
-            cwd=str(git_root),
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
+        res = git(git_root, "diff", "-U0", "HEAD", "--", rel_path, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return []
     if res.returncode != 0 or not res.stdout:
