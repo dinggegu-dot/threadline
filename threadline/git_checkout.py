@@ -16,6 +16,25 @@ _MARKER = "threadline-checkout.json"
 _LOCAL_SETTINGS = r"^core\.(autocrlf|eol|filemode|ignorecase|precomposeunicode|symlinks)$"
 
 
+def crlf_paths(root: Path) -> list[str]:
+    """在对端写入前记录 Git 实际将 LF 检出为 CRLF 的路径，不能事后猜测。"""
+    lines = git(root, "ls-files", "--eol", "-z", check=True).stdout
+    paths = []
+    for record in lines.split(b"\0"):
+        flags, _, path = record.partition(b"\t")
+        if flags.split()[:2] == [b"i/lf", b"w/crlf"]:
+            paths.append(path.decode("utf-8"))
+    return paths
+
+
+def original_bytes(root: Path, base: str, rel: str, crlf: list[str] | None) -> bytes | None:
+    blob = git(root, "cat-file", "blob", f"{base}:{rel}")
+    if blob.returncode:
+        return None
+    # 不运行外部过滤器。调用方仍需将完整的工作树字节与派单时的原件指纹逐一核对。
+    return blob.stdout.replace(b"\n", b"\r\n") if crlf and rel in crlf else blob.stdout
+
+
 def _local_layout(repo: Path, dest: Path, common: Path) -> None:
     # 只带入检出文件所需的设置。不复制远端、凭据、钩子或用户的整个 Git 配置。
     config = git(repo, "config", "--local", "--null", "--get-regexp", _LOCAL_SETTINGS)

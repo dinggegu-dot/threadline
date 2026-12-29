@@ -22,7 +22,7 @@ from . import (
     normalize_task_slug,
     runtime_label,
 )
-from . import edit_context, recovery, sandbox_state
+from . import edit_context, git_checkout, recovery, sandbox_state
 from .ast_slicer import build_smart_context_slices, detect_sandbox_env_manifest
 from .config import (
     BridgePaths,
@@ -1710,6 +1710,7 @@ class BridgeService:
                 home=self.paths.home,
                 expected_worktree_digest=ex.get("worktree_digest") or "",
                 expected_file_modes=snap.get("file_modes"),
+                crlf_paths=snap.get("crlf_paths"),
                 expected_main_dirty_digest=str(snap.get("main_dirty_digest") or ""),
                 force=force,
                 record_apply=lambda: self._mark_resolved(ex, "applied"),
@@ -1775,6 +1776,7 @@ class BridgeService:
 
         sandbox_identity = sandbox_state.identity(wt_path)
         _resources.callback(remove_isolated_sandbox, repo_root, wt_path, expected_identity=sandbox_identity)
+        crlf = git_checkout.crlf_paths(wt_path)
         if not include_dirty:
             # 旧版交接包包含主目录差异和历史。只使用提交版本时不自动附带这类资料。
             rules = extract_live_agents_digest(wt_path / ws.relative_to(repo_root), home=self.paths.home)
@@ -1823,6 +1825,7 @@ class BridgeService:
                 "base_sha": base_sha,
                 "main_dirty_digest": main_dirty_digest,
                 "file_modes": changeset["file_modes"],
+                "crlf_paths": crlf,
                 "sandbox_identity": sandbox_identity,
                 "include_dirty": include_dirty,
             },
@@ -3051,6 +3054,7 @@ class BridgeService:
                 home=self.paths.home,
                 expected_worktree_digest=head.get("worktree_digest") or "",
                 expected_file_modes=snap.get("file_modes"),
+                crlf_paths=snap.get("crlf_paths"),
                 expected_main_dirty_digest=str(snap.get("main_dirty_digest") or ""),
                 force=force,
                 record_apply=lambda: self._mark_resolved(head, "applied"),

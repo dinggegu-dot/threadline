@@ -740,6 +740,7 @@ def apply_worktree_changeset(
     expected_main_dirty_digest: str = "",
     expected_worktree_digest: str = "",
     expected_file_modes: dict[str, int] | None = None,
+    crlf_paths: list[str] | None = None,
     home: Path | None = None,
     force: bool = False,
     record_apply: Callable[[], None] | None = None,
@@ -784,8 +785,8 @@ def apply_worktree_changeset(
         files = {}
         for rel, dst in targets.items():
             expected[rel] = file_hash(dst)
-            original = _git(wt_root, "cat-file", "blob", f"{base_sha}:{rel}")
-            base_hash = hashlib.sha256(original.stdout).hexdigest() if not original.returncode else None
+            original = git_checkout.original_bytes(wt_root, base_sha, rel, crlf_paths)
+            base_hash = hashlib.sha256(original).hexdigest() if original is not None else None
             if base_hash != expected[rel] and not force:
                 raise ValueError(f"试改基线与工作区不符：{rel}")
             # v4 的 HEAD 补丁不包含未跟踪原件。即使强制合入也不能丢掉这类文件。

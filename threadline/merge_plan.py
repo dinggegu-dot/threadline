@@ -17,6 +17,7 @@ from .file_metadata import check_creation_metadata, check_replaceable
 from .file_transaction import (
     RecoveryRequired, checked_path, commit_files, file_hash, remove_empty_dirs, replace_file,
 )
+from .git_checkout import original_bytes
 from .git_commands import changed_paths, git as _git
 
 
@@ -56,8 +57,7 @@ def _read_checked(path: Path, expected: str | None) -> bytes | None:
 
 def _base_bytes(root: Path, meta: dict, rel: str) -> bytes | None:
     if meta["kind"] == "git_worktree":
-        res = _git(root, "cat-file", "blob", f"{meta['base_sha']}:{rel}")
-        return res.stdout if res.returncode == 0 else None
+        return original_bytes(root, meta["base_sha"], rel, meta.get("crlf_paths"))
     return _read_checked(checked_path(root, ".threadline-baseline/" + rel),
                          meta["main_baseline_hashes"].get(rel))
 

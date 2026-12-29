@@ -20,7 +20,7 @@ import tempfile
 import time
 from typing import Any, Callable, Iterable
 
-from . import recovery
+from . import git_checkout, recovery
 from .sandbox_state import identity as sandbox_identity, seal_path as _seal_path
 from .scope import normalize_scope_pattern as _normalize_scope_pattern, path_matches_pattern as _path_matches_pattern
 from .file_clone import copy_entry_cow as _copy_entry_cow
@@ -261,8 +261,10 @@ def create_isolated_sandbox(
             home=home,
         )
         sandbox_root = wt_path
+        crlf = git_checkout.crlf_paths(wt_path)
     else:
         kind = "apfs_staging"
+        crlf = []
         primary_root = ws_resolved
         rel_sub = ""
         dest_path.mkdir(parents=True, exist_ok=False)
@@ -341,6 +343,7 @@ def create_isolated_sandbox(
         "sandbox_root": str(sandbox_root),
         "exec_cwd": str(exec_cwd),
         "base_sha": base_sha,
+        "crlf_paths": crlf,
         "include_dirty": include_dirty,
         "hydrated_links": hydrated_links,
         "tmp_dir": str(tmp_dir),

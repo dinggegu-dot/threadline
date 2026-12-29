@@ -142,6 +142,48 @@ class GitIsolationTests(unittest.TestCase):
         self.assertEqual(git(checkout, "status", "--porcelain"), b"")
         remove_isolated_worktree(self.repo, checkout)
 
+    def test_crlf_baseline_preview_apply_and_undo_are_byte_exact(self):
+        git(self.repo, "config", "--local", "core.autocrlf", "true")
+        path = self.repo / "app.py"
+        path.rename(self.root / "lf")
+        git(self.repo, "checkout", "--", "app.py")
+        before = path.read_bytes()
+        self.assertEqual(before, b"print('v1')\r\n")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), b"")
+
+        def change(cwd, _):
+            (cwd / "app.py").write_bytes(b"print('edited')\r\n")
+            return {}
+
+        driver = _ScriptedSandboxDriver("codex", [change, change])
+        service = BridgeService(paths=self.paths, codex_driver=driver)
+        service.peer_delegate(self.repo, "edit")
+        review = service.peer_apply(self.repo, action="preview")
+        self.assertTrue(review["can_apply"])
+        service.peer_apply(self.repo, action="apply", review_token=review["review_token"])
+        self.assertEqual(path.read_bytes(), b"print('edited')\r\n")
+        service.peer_apply(self.repo, action="undo")
+        self.assertEqual(path.read_bytes(), before)
+        legacy = service.peer_try_in_worktree(self.repo, "edit", target_runtime="codex")
+        service.peer_try_in_worktree(self.repo, action="apply", exchange_id=legacy["exchange_id"])
+        self.assertEqual(path.read_bytes(), b"print('edited')\r\n")
+
+    def test_cannot_mask_an_uncommitted_end_of_line_change_as_a_conversion(self):
+        git(self.repo, "config", "--local", "core.autocrlf", "false")
+        path = self.repo / "app.py"
+        path.write_bytes(b"print('v1')\r\n")
+        self.assertTrue(git(self.repo, "status", "--porcelain"))
+
+        def change(cwd, _):
+            (cwd / "app.py").write_bytes(b"new\n")
+            return {}
+
+        service = BridgeService(paths=self.paths, codex_driver=_ScriptedSandboxDriver("codex", [change]))
+        service.peer_delegate(self.repo, "edit", include_dirty=False)
+        with self.assertRaisesRegex(ValueError, "隔离基线"):
+            service.peer_apply(self.repo, action="preview")
+        self.assertEqual(path.read_bytes(), b"print('v1')\r\n")
+
     def test_failed_dispatch_cleans_only_the_private_checkout(self):
         (self.repo / "app.py").write_text("local\n")
         before = snapshot(self.repo)
