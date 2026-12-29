@@ -23,6 +23,7 @@ from . import (
     runtime_label,
 )
 from . import recovery
+from .file_transaction import CommitRejected
 from .ast_slicer import build_smart_context_slices, detect_sandbox_env_manifest
 from .config import (
     BridgePaths,
@@ -254,11 +255,23 @@ class BridgeService:
         return root.resolve()
 
     def _mark_resolved(self, head: dict, status: str, bundle: str = "") -> None:
-        if not self.ledger.update_exchange_status(
-            head["id"], status, undo_bundle_path=bundle, expected_status=head["status"],
-            task_slug=head.get("task_slug") or "", project_key=head.get("project_key") or "",
-        ):
-            raise ValueError("工单状态已变化，请重新核对")
+        try:
+            if not self.ledger.update_exchange_status(
+                head["id"], status, undo_bundle_path=bundle, expected_status=head["status"],
+                task_slug=head.get("task_slug") or "", project_key=head.get("project_key") or "",
+            ):
+                raise ValueError("工单状态已变化，请重新核对")
+        except BaseException as exc:
+            # SQLite 可能已经提交，只是调用方没收到回执。通过独立连接核对这次工单和备份。
+            actual = self.ledger.get(head["id"])
+            prior = head.get("undo_bundle_path") or ""
+            if actual:
+                state = actual["status"], actual.get("undo_bundle_path") or ""
+                if state == (status, bundle or prior):
+                    return
+                if status != "discarded" and state == (head["status"], prior):
+                    raise CommitRejected() from exc
+            raise
 
     def _finish_transition(
         self, payload: dict, ws: Path, linked: tuple[Path, ...], *, sandbox: Path | None = None,
@@ -296,6 +309,11 @@ class BridgeService:
         """执行全链路有界环形垃圾回收：清悬空沙箱/截图、淘汰超额(>3)或超期(>24h)备份、裁日志并截断 SQLite WAL。"""
         # GC 扫描的是全局目录，必须保护所有项目的活跃单，不能只取当前项目最近几条。
         active_sbs = self.ledger.active_sandbox_paths()
+        # 已结单但恢复标记尚在时，隔离区可能是提案原文的唯一副本。
+        for ident in recovery.pending(self.paths.backups_dir):
+            record = self.ledger.get(ident)
+            if record and record.get("worktree_path"):
+                active_sbs.add(record["worktree_path"])
         if preserve is not None:
             active_sbs.add(str(preserve))
         try:

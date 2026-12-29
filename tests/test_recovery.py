@@ -2,14 +2,17 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from test_v5_supervised_delegation import _ScriptedSandboxDriver
 from threadline.config import BridgePaths
+from threadline.file_transaction import RecoveryRequired
 from threadline.review_view import render_review
 from threadline.service import BridgeService
 from threadline.sandbox import prune_threadline_storage
@@ -24,7 +27,12 @@ from threadline.service import BridgeService
 root = Path(sys.argv[1])
 paths = BridgePaths.detect(home=root, ledger_dir=root / "state")
 svc = BridgeService(paths=paths)
-svc.ledger.update_exchange_status = lambda *a, **kw: os._exit(90)
+update = svc.ledger.update_exchange_status
+def interrupt(*args, **kwargs):
+    if sys.argv[4] == "after":
+        assert update(*args, **kwargs)
+    os._exit(90)
+svc.ledger.update_exchange_status = interrupt
 svc.peer_apply(root / "project", action=sys.argv[2], task_slug=sys.argv[3])
 """
 
@@ -50,9 +58,9 @@ class InterruptedWriteTests(unittest.TestCase):
         self.box = Path(ticket["sandbox_root"])
         self.ident = ticket["exchange_id"]
 
-    def interrupt(self, action):
+    def interrupt(self, action, phase="before"):
         child = subprocess.run(
-            [sys.executable, "-B", "-c", _INTERRUPT, str(self.root), action, self.ident],
+            [sys.executable, "-B", "-c", _INTERRUPT, str(self.root), action, self.ident, phase],
             cwd=Path(__file__).resolve().parents[1], timeout=20, capture_output=True,
             env={**os.environ, "HOME": str(self.root), "THREADLINE_HOME": str(self.root)},
         )
@@ -102,6 +110,38 @@ class InterruptedWriteTests(unittest.TestCase):
             self.svc.peer_apply(self.ws, action="undo", force=True)
         self.assertTrue(prior.is_file())
 
+    def test_lost_receipt_after_sqlite_commit_does_not_reverse_the_files(self):
+        ledger = self.svc.ledger
+        update = ledger.update_exchange_status
+
+        def interrupt_after_commit(*args, **kwargs):
+            self.assertTrue(update(*args, **kwargs))
+            raise KeyboardInterrupt()
+
+        with patch.object(ledger, "update_exchange_status", side_effect=interrupt_after_commit):
+            applied = self.svc.peer_apply(self.ws, action="apply")
+            self.assertTrue(applied["applied"])
+            self.assertEqual(self.path.read_text(), "edited")
+            self.assertEqual(ledger.get(self.ident)["status"], "applied")
+            bundle = Path(applied["undo_bundle_path"])
+            self.assertEqual((bundle / "files/note").read_text(), "original")
+            self.assertTrue(self.svc.peer_apply(self.ws, action="undo")["undone"])
+            self.assertEqual(ledger.get(self.ident)["status"], "undone")
+            self.assertEqual(self.path.read_text(), "original")
+            self.assertFalse(bundle.exists())
+
+    def test_unreadable_commit_outcome_retains_both_versions(self):
+        ledger = self.svc.ledger
+        with patch.object(ledger, "update_exchange_status", side_effect=sqlite3.OperationalError("write")), \
+                patch.object(ledger, "get", side_effect=sqlite3.OperationalError("read")):
+            with self.assertRaisesRegex(RecoveryRequired, "账本"):
+                self.svc.peer_apply(self.ws, action="apply")
+        self.assertEqual(self.path.read_text(), "edited")
+        self.assertEqual(ledger.get(self.ident)["status"], "ready")
+        task = self.svc.peer_apply(self.ws)["tasks"][0]
+        self.assertEqual(task["next_action"], "inspect_recovery")
+        self.assertEqual((Path(task["recovery_path"]) / "files/note").read_text(), "original")
+
     def test_explicit_retention_renews_the_orphan_cleanup_window(self):
         old = time.time() - 13 * 3600
         os.utime(self.box, (old, old))
@@ -116,3 +156,17 @@ class InterruptedWriteTests(unittest.TestCase):
         self.assertFalse(self.box.exists())
         self.assertTrue(self.svc.peer_apply(self.ws, action="undo")["undone"])
         self.assertEqual(self.path.read_text(), "original")
+
+    def test_interruption_after_commit_protects_the_proposal_from_global_gc(self):
+        self.interrupt("apply", "after")
+        self.assertEqual(self.svc.ledger.get(self.ident)["status"], "applied")
+        self.path.write_text("subsequent edits")
+        old = time.time() - 13 * 3600
+        os.utime(self.box, (old, old))
+        other = self.root / "another-project"
+        other.mkdir()
+        self.svc.peer_apply(other, action="gc")
+        self.assertEqual((self.box / "note").read_text(), "edited")
+        self.assertEqual(self.path.read_text(), "subsequent edits")
+        with self.assertRaisesRegex(ValueError, "人工核对"):
+            self.svc.peer_apply(self.ws, action="undo")

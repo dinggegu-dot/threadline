@@ -255,6 +255,10 @@ class RecoveryRequired(RuntimeError):
     """补偿失败时保留原始副本，禁止当作成功或自动清空。"""
 
 
+class CommitRejected(RuntimeError):
+    """回读确认账本仍在操作前的状态，可以安全补偿文件。"""
+
+
 def commit_files(root: Path, files: dict, originals: Path, expected: dict, before_write=None, *,
                  expected_modes: dict[str, int] | None = None,
                  after_write: Callable[[], None] | None = None) -> list[str]:
@@ -298,6 +302,7 @@ def commit_files(root: Path, files: dict, originals: Path, expected: dict, befor
 
     if before_write:
         before_write(saved)
+    committing = False
     try:
         for rel, (src, mode, digest) in files.items():
             dst = checked_path(root, rel)
@@ -308,24 +313,29 @@ def commit_files(root: Path, files: dict, originals: Path, expected: dict, befor
                         created.append(str(parent.relative_to(root)))
             replace_file(dst, src, mode, expected[rel], digest, expected_mode=saved[rel][1])
             completed.append(rel)
-        # 账本更新也处在可补偿范围内。调用方只在这一回调内提交单一状态变更。
+        # 进入状态提交后，只有确认未提交才可以补偿文件。中断可能发生在 SQLite 提交之后。
         if after_write:
+            committing = True
             after_write()
         return created
     except BaseException as exc:
+        if committing and not isinstance(exc, CommitRejected):
+            raise RecoveryRequired(f"无法确认账本提交结果，请保留现场并核对原件：{originals}") from exc
         failures = []
         for rel in reversed(completed):
             try:
                 src, mode, digest = saved[rel]
                 replace_file(checked_path(root, rel), src, mode, files[rel][2], digest,
                              expected_mode=files[rel][1] & 0o777)
-            except Exception as recovery_error:
+            except BaseException as recovery_error:
                 detail = f"{rel}（{recovery_error}）" if isinstance(recovery_error, RecoveryRequired) else rel
                 failures.append(detail)
         remove_empty_dirs(root, created)
         if failures:
             prior = f"。{exc}" if isinstance(exc, RecoveryRequired) else ""
             raise RecoveryRequired(f"部分文件需人工恢复 {failures}，原件位于 {originals}{prior}") from exc
+        if isinstance(exc, CommitRejected) and exc.__cause__ is not None:
+            raise exc.__cause__ from None
         raise
 
 
