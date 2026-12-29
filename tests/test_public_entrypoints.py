@@ -121,10 +121,13 @@ class ProcessTests(unittest.TestCase):
         return proc
 
     def mcp(self, action, **args):
+        return self.call_tool("peer_apply", action=action, **args)
+
+    def call_tool(self, name, **args):
         requests = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "peer_apply", "arguments": {"action": action, **args}}},
+            {"id": 2, "method": "tools/call", "params": {"name": name, "arguments": args}},
             {"id": 3, "method": "ping"},
         ]
         stream = "".join(json.dumps({"jsonrpc": "2.0", **req}) + "\n" for req in requests)
@@ -204,6 +207,29 @@ class ProcessTests(unittest.TestCase):
         self.run_cli("apply", "--action", "discard")
         missing = self.run_cli("apply", "--action", "preview", expected=1)
         self.assertEqual(json.loads(missing.stderr)["error"], "ValueError")
+
+    def test_old_nonfinite_job_result_cannot_break_json_clients(self):
+        svc = BridgeService(paths=BridgePaths.detect(home=self.root, ledger_dir=self.state))
+        job = svc.ledger.create_job(workspace=self.ws, kind="audit", task="test",
+                                    source_runtime="antigravity", target_runtime="codex")
+        job_id = job["job_id"]
+        svc.ledger.update_job(job_id, status="completed", result={"score": float("nan")})
+        error, data = self.call_tool("peer_jobs", action="get", job_id=job_id)
+        self.assertTrue(error)
+        self.assertEqual(data["error"], "ValueError")
+        proc = self.run_cli("jobs", "--action", "get", "--id", job_id, expected=1)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(json.loads(proc.stderr)["error"], "ValueError")
+
+    def test_stdio_history_keeps_a_long_matching_exchange(self):
+        svc = BridgeService(paths=BridgePaths.detect(home=self.root, ledger_dir=self.state))
+        ex = svc.ledger.record(workspace=self.ws, kind="audit", task="fixture needle",
+                               source_runtime="codex", target_runtime="antigravity",
+                               summary="needle " + "长" * 16000, response={})
+        error, result = self.call_tool("peer_search_history", query="needle")
+        self.assertFalse(error)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["exchange_hits"][0]["id"], ex["id"])
 
     def test_invalid_json_does_not_end_session(self):
         inputs = ['{', r'{"id":"\udfff"}', '{"bad": NaN}', '[' * 2000 + ']' * 2000,

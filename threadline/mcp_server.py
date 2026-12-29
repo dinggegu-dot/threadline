@@ -18,49 +18,13 @@ from typing import Any
 from . import __version__, normalize_runtime
 from .config import BridgePaths, redact_secrets
 from .drivers import DriverInvocationError
+# 仍从这里导出 5.1 调用方使用的工具表和校验函数。
 from .tools import TOOLS, TOOLS_BY_NAME, build_tools, invoke_tool, operation_failed, _validate_tool_args
+from .tool_output import tool_text as _tool_text
 from .service import BridgeService
 
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-
-
-_MAX_TOOL_BYTES = 32768
-
-
-def _tool_text(payload: dict[str, Any]) -> str:
-    """超限时按字段裁剪，保留完整 JSON、状态和可追溯 ID，不切断证据围栏。"""
-    def encode(value: Any) -> str:
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-    raw = encode(payload)
-    if len(raw.encode("utf-8")) <= _MAX_TOOL_BYTES:
-        return raw
-    compact: dict[str, Any] = {"truncated": True}
-    priority = ("error", "message", "status", "exchange_id", "job_id", "task_slug", "action",
-                "applied", "undone", "discarded", "sandbox_cleaned", "can_apply", "review_token",
-                "gate_passed", "gate_report", "counts", "next_action", "conflict", "conflicting_files",
-                "reason", "will_reverify", "inbox_pulse", "tasks", "jobs")
-    for key in dict.fromkeys((*priority, *payload)):
-        if key not in payload or key == "truncated":
-            continue
-        value = payload[key]
-        if key in {"tasks", "jobs"} and isinstance(value, list):
-            keep = ("task_slug", "exchange_id", "job_id", "status", "gate_passed", "can_undo", "next_action")
-            value = [{k: item[k] for k in keep if k in item} for item in value if isinstance(item, dict)]
-        if key == "diff_evidence":
-            compact["diff_incomplete"] = True
-        if key == "diff_incomplete" and compact.get(key):
-            continue
-        if key == "gate_report" and isinstance(value, dict):
-            value = {k: value[k] for k in ("passed", "circuit_breaker", "auto_bounces_used", "visual_passed") if k in value}
-        if isinstance(value, str) and len(value) > 2000 and "<peer_context_evidence>" not in value:
-            value = value[:2000] + "…"
-        if len(encode(value).encode("utf-8")) <= 8192:
-            compact[key] = value
-            if len(encode(compact).encode("utf-8")) > _MAX_TOOL_BYTES:
-                del compact[key]
-    return encode(compact)
 
 
 def _rpc_error(identifier: Any, code: int, message: str) -> dict[str, Any]:

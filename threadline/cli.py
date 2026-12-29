@@ -263,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
             print(render_review(invoke_tool(service, "peer_apply", public)))
             return 0
         payload = invoke_tool(service, COMMANDS[cmd], public)
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2))
         return 1 if operation_failed(payload) else 0
     except (KeyError, ValueError, TypeError, RuntimeError, OSError, OverflowError,
             sqlite3.Error, subprocess.SubprocessError) as exc:
