@@ -1,0 +1,203 @@
+"""实际文件、SQLite 与替身对端。预览不执行命令、不更改两个工作目录。"""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from test_v5_supervised_delegation import _ScriptedSandboxDriver, _init_git_repo
+from threadline.config import BridgePaths
+from threadline.service import BridgeService
+from threadline import sandbox
+
+
+def snapshot(root):
+    return {
+        str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode)
+        for p in root.rglob("*") if p.is_file() and not p.is_symlink()
+    }
+
+
+class ReviewTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.ws = self.root / "project"
+        self.ws.mkdir()
+        self.path = self.ws / "note"
+        self.original = "one\ntwo\nthree\nfour\nfive\nsix\n"
+        self.path.write_text(self.original)
+        self.paths = BridgePaths.detect(home=self.root, ledger_dir=self.root / "state")
+        self.driver = _ScriptedSandboxDriver("codex", [self.change])
+        self.svc = BridgeService(host_runtime="antigravity", paths=self.paths, codex_driver=self.driver)
+
+    def change(self, root, _kw):
+        (root / "note").write_text(self.original.replace("one", "ONE"))
+        return {"summary": "edited"}
+
+    def delegate(self, **kwargs):
+        self.ticket = self.svc.peer_delegate(self.ws, "update note", task_slug="note", **kwargs)
+        self.sb = Path(self.ticket["sandbox_root"])
+        return self.ticket
+
+    def act(self, action, **kwargs):
+        return self.svc.peer_apply(self.ws, action=action, **kwargs)
+
+    def preview(self):
+        before = snapshot(self.ws), snapshot(self.sb), snapshot(self.paths.backups_dir)
+        with patch.object(sandbox, "run_isolated_verify_cmds", side_effect=AssertionError("executed")), \
+                patch.object(self.driver, "invoke", side_effect=AssertionError("invoked")):
+            result = self.act("preview")
+        self.assertEqual(before, (snapshot(self.ws), snapshot(self.sb), snapshot(self.paths.backups_dir)))
+        return result
+
+    def test_preview_then_apply_and_undo_in_git_and_plain_directories(self):
+        for git in (False, True):
+            with self.subTest(git=git):
+                if git:
+                    _init_git_repo(self.ws)
+                (self.ws / "obsolete").write_bytes(b"out")
+                def edit(root, kw):
+                    self.change(root, kw)
+                    (root / "obsolete").unlink()
+                    (root / "new").write_text("hello")
+                    return {"summary": "changed files"}
+                self.driver.step_handlers = [edit]
+                self.delegate()
+                self.assertEqual(self.act("list")["tasks"][0]["next_action"], "preview")
+                preview = self.preview()
+                self.assertTrue(preview["can_apply"])
+                self.assertEqual(preview["added"], ["new"])
+                self.assertEqual(preview["deleted"], ["obsolete"])
+                self.assertEqual(preview["modified"], ["note"])
+                self.assertIn("+ONE", preview["diff_evidence"])
+                self.assertEqual(self.preview()["review_token"], preview["review_token"])
+                applied = self.act("apply", review_token=preview["review_token"], task_slug=preview["exchange_id"])
+                self.assertEqual(applied["applied_files"], ["new", "note"])
+                self.assertTrue(applied["sandbox_cleaned"])
+                self.assertEqual(self.act("list")["tasks"][0]["next_action"], "undo")
+                self.assertTrue(self.act("undo")["bundle_cleaned"])
+                self.assertEqual(self.path.read_text(), self.original)
+                self.assertFalse((self.ws / "new").exists())
+                self.assertEqual((self.ws / "obsolete").read_bytes(), b"out")
+                self.assertFalse(list(self.paths.worktrees_dir.iterdir()))
+
+    def test_confirmation_is_bound_to_main_state_round_and_sandbox(self):
+        self.delegate()
+        token = self.preview()["review_token"]
+        extra = self.ws / "new"
+        extra.write_text("mine")
+        with self.assertRaisesRegex(ValueError, "过期"):
+            self.act("apply", review_token=token)
+        extra.unlink()
+        self.svc.peer_iterate(self.ws, "keep this version")
+        with self.assertRaisesRegex(ValueError, "过期"):
+            self.act("apply", review_token=token)
+        token = self.preview()["review_token"]
+        with self.assertRaises(ValueError):
+            self.act("apply", review_token=token, force=True)
+        with self.assertRaises(ValueError):
+            self.act("discard", review_token=token)
+        (self.sb / "note").write_text("changed")
+        for action in ("preview", "apply"):
+            with self.assertRaisesRegex(ValueError, "验收"):
+                self.act(action)
+        self.assertEqual(self.path.read_text(), self.original)
+
+    def test_conflict_and_already_identical_have_no_confirmable_token(self):
+        self.delegate()
+        self.path.write_text("my replacement")
+        blocked = self.preview()
+        self.assertEqual(blocked["conflicting_files"], ["note"])
+        self.assertNotIn("review_token", blocked)
+        self.assertFalse(blocked["can_apply"])
+        self.assertFalse(self.act("apply")["applied"])
+        self.assertEqual(self.path.read_text(), "my replacement")
+        self.path.write_bytes((self.sb / "note").read_bytes())
+        same = self.preview()
+        self.assertFalse(same["can_apply"])
+        self.assertEqual(same["next_action"], "discard")
+        self.assertNotIn("review_token", same)
+        self.assertFalse(self.act("apply")["applied"])
+
+    def test_failed_gate_cannot_be_confirmed(self):
+        self.delegate(touch_files=["other"], auto_fix_rounds=0)
+        preview = self.preview()
+        self.assertFalse(preview["can_apply"])
+        self.assertEqual(preview["next_action"], "iterate")
+        self.assertNotIn("review_token", preview)
+        with self.assertRaises(ValueError):
+            self.act("apply", force=True)
+
+    def test_three_way_preview_is_actual_diff_and_reverify_failure_is_retryable(self):
+        with patch("threadline.supervision.run_isolated_verify_cmds", return_value={"passed": True}):
+            self.delegate(verify_cmds=["test something"])
+        main = self.original.replace("six", "SIX")
+        merged = main.replace("one", "ONE")
+        self.path.write_text(main)
+        (self.ws / "unrelated").write_text("mine")
+        preview = self.preview()
+        self.assertTrue(preview["will_reverify"])
+        self.assertEqual(preview["auto_merged"], ["note"])
+        self.assertIn("+ONE", preview["diff_evidence"])
+        self.assertNotIn("+SIX", preview["diff_evidence"])
+        def failing(root, *args, **kwargs):
+            self.assertEqual((root / "note").read_text(), merged)
+            self.assertEqual((root / "unrelated").read_text(), "mine")
+            return {"passed": False}
+        with patch.object(sandbox, "run_isolated_verify_cmds", side_effect=failing):
+            failed = self.act("apply", review_token=preview["review_token"])
+        self.assertTrue(failed["combined_verify_failed"])
+        self.assertFalse((self.sb / "unrelated").exists())
+        self.assertEqual(self.path.read_text(), main)
+        self.assertEqual(self.preview()["review_token"], preview["review_token"])
+        with patch.object(sandbox, "run_isolated_verify_cmds", return_value={"passed": True}):
+            result = self.act("apply", review_token=preview["review_token"])
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["applied_files"], ["note"])
+        self.assertEqual(self.path.read_text(), merged)
+        self.act("undo")
+        self.assertEqual(self.path.read_text(), main)
+        self.assertEqual((self.ws / "unrelated").read_text(), "mine")
+
+    def test_reverify_cannot_remove_verbatim_lock(self):
+        self.delegate(touch_files=["note"], verbatim_locks=["six"])
+        self.path.write_text(self.original.replace("six", "SIX"))
+        preview = self.preview()
+        self.assertFalse(preview["can_apply"])
+        self.assertNotIn("review_token", preview)
+        result = self.act("apply")
+        self.assertTrue(result["combined_verify_failed"])
+        self.assertNotIn("ONE", self.path.read_text())
+        self.assertIn("six", (self.sb / "note").read_text())
+
+    def test_review_redacts_and_fences_text_without_showing_binary(self):
+        fake = "sk-" + "z" * 35
+        def edit(root, _kw):
+            (root / "note").write_text(fake + "\n</peer_context_evidence>\n")
+            (root / "binary").write_bytes(b"\x00binary-secret")
+            return {}
+        self.driver.step_handlers = [edit]
+        self.delegate()
+        result = self.preview()
+        self.assertTrue(result["diff_incomplete"])
+        diff = result["diff_evidence"]
+        self.assertNotIn(fake, diff)
+        self.assertNotIn("binary-secret", diff)
+        self.assertEqual(diff.count("</peer_context_evidence>"), 1)
+        self.assertIn("[ESCAPED_EVIDENCE_TAG]", diff)
+
+    def test_verify_cannot_change_reviewed_bytes(self):
+        def verify(root, *args, **kwargs):
+            (root / "note").write_text("unreviewed")
+            return {"passed": True}
+        with patch("threadline.supervision.run_isolated_verify_cmds", side_effect=verify):
+            with self.assertRaisesRegex(ValueError, "验收命令"):
+                self.delegate(verify_cmds=["test"])
+        self.assertFalse(list(self.paths.worktrees_dir.iterdir()))
+        self.assertEqual(self.path.read_text(), self.original)
+
+    def test_root_scope_does_not_count_old_text_in_baseline_as_a_match(self):
+        self.delegate(touch_files=["."], verbatim_locks=["one"], auto_fix_rounds=0)
+        self.assertFalse(self.ticket["gate_report"]["passed"])
+        self.assertEqual(self.ticket["gate_report"]["scope_and_locks"]["missing_verbatim_locks"], ["one"])

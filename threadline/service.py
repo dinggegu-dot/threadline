@@ -1,4 +1,4 @@
-"""Threadline v4 核心多端协同服务：极速本地底座、智能预内联、纯增量续聊、三档路由、异步单、全局记忆与试改闭环。"""
+"""CLI 和 MCP 共用的跨端协作服务。"""
 from __future__ import annotations
 
 from collections import Counter
@@ -55,6 +55,7 @@ from .sandbox import (
     run_isolated_verify_cmds,
     undo_applied_bundle,
 )
+from .supervision import run_supervised_rounds
 from .visual_probe import NoPreviewEntry, capture_visual_reality
 from .worker import read_recent_run_events, spawn_detached_job
 
@@ -244,6 +245,32 @@ def _verify_findings_evidence(
     }
 
 
+def _task_card(head: dict[str, Any]) -> dict[str, Any]:
+    """列表只展示已记录的验收结果。预览时才读取当前文件进行比较。"""
+    status = head["status"]
+    bundle = head.get("undo_bundle_path")
+    undo = bool(status == "applied" and bundle and (Path(bundle) / "manifest.json").is_file())
+    if status in {"applied", "undone", "discarded"}:
+        next_action = "undo" if undo else None
+    elif head["kind"] == "try_worktree":
+        next_action = "review_legacy_diff"
+    else:
+        next_action = "preview" if status == "ready" else "iterate"
+    return {
+        "task_slug": head.get("task_slug") or head["id"], "exchange_id": head["id"],
+        "status": status, "round_index": head["round_index"], "target_runtime": head["target_runtime"],
+        "gate_passed": (head.get("verify_report") or {}).get("passed"),
+        "changed_files": (head.get("snapshot") or {}).get("changed_files") or [],
+        "can_undo": undo, "next_action": next_action, "created_iso": head["created_iso"],
+        "summary_evidence": fence_untrusted_history(head.get("summary") or ""),
+    }
+
+
+def _review_hint(slug: str) -> str:
+    return (f"调用 peer_apply(action='preview', task_slug='{slug}') 核对实际差异和冲突。"
+            "向用户展示结果，确认后用返回的 exchange_id 作为 task_slug，携带 review_token 执行 apply。")
+
+
 def _sandbox_operation(method):
     """每次调用独立管理锁和新沙箱；登记成功后由账本接管生命周期。"""
     @wraps(method)
@@ -254,7 +281,7 @@ def _sandbox_operation(method):
 
 
 class BridgeService:
-    """面向 MCP 与 CLI 的统一 N×N 多软件极速直连协同服务（v4.0.0）。"""
+    """协调宿主、隔离区、验收和本机账本。"""
 
     def __init__(
         self,
@@ -2374,10 +2401,10 @@ class BridgeService:
         if ws.resolve() != primary_root.resolve():
             try:
                 sub = str(ws.resolve().relative_to(primary_root.resolve()))
-                return f"{sub}/{p_part.lstrip('./')}".rstrip("/")
+                return f"{sub}/{p_part.removeprefix('./')}".rstrip("/")
             except ValueError:
                 pass
-        return p_part.lstrip("./").rstrip("/")
+        return p_part.removeprefix("./").rstrip("/")
 
     @staticmethod
     def _prefixes_overlap(pat_a: str, pat_b: str) -> bool:
@@ -2401,7 +2428,7 @@ class BridgeService:
         allow_overlap: bool = False,
     ) -> None:
         """派单前文件交集雷达：防止同一项目两张并行工单同时改同一文件导致合入踩踏。"""
-        active_heads = self.ledger.list_delegation_heads(ws, linked_workspaces=linked, include_closed=False, limit=30)
+        active_heads = self.ledger.list_delegation_heads(ws, linked_workspaces=linked, include_closed=False, limit=None)
         for h in active_heads:
             h_slug = (h.get("task_slug") or "").lower()
             if h_slug and h_slug == new_slug.lower():
@@ -2442,199 +2469,6 @@ class BridgeService:
                     f"派单前冲突雷达拦截：在途活跃工单 {h_slug!r} 正在修改重叠路径（{', '.join(overlaps[:5])}）。"
                     f"建议先合入 {h_slug!r}、改传 stack_on={h_slug!r} 在其隔离区之上堆叠施工，或显式传 allow_overlap=True 强制并行。"
                 )
-
-    @staticmethod
-    def _format_gate_bounce_prompt(
-        *,
-        round_no: int,
-        scope_locks: dict[str, Any],
-        verify_report: dict[str, Any],
-        empty_change: bool,
-    ) -> str:
-        issues: list[str] = []
-        if empty_change:
-            issues.append("- 尚未检测到任何实际文件变更，请直接在当前隔离目录内落盘代码/文稿修改，不要只给口头建议。")
-        if scope_locks.get("forbidden_hits"):
-            issues.append(
-                f"- 触碰了契约严禁修改的文件：{', '.join(scope_locks['forbidden_hits'])}（请立即将其恢复至基线原状）。"
-            )
-        if scope_locks.get("out_of_scope_hits"):
-            issues.append(
-                f"- 修改了超出 touch_files 授权范围的文件：{', '.join(scope_locks['out_of_scope_hits'])}（请立即回滚越界文件，仅在授权范围内实现）。"
-            )
-        if scope_locks.get("missing_verbatim_locks"):
-            locks_txt = "\n  ".join(repr(s) for s in scope_locks["missing_verbatim_locks"])
-            issues.append(f"- 以下契约锁死的原样文案/字面量未在目标文件中原封不动保留（一字不许改）：\n  {locks_txt}")
-        if not verify_report.get("passed"):
-            for r in verify_report.get("results") or []:
-                if not r.get("passed"):
-                    issues.append(
-                        f"- 硬验收命令未通过：`{r['command']}` (exit_code={r['exit_code']})\n"
-                        f"  报错输出尾部：\n```\n{r.get('output_tail') or '(无输出)'}\n```"
-                    )
-        return (
-            f"【Threadline 第 1 层硬门禁自动打回 · 第 {round_no} 轮修补】\n"
-            "你上一轮在隔离区的产出未通过确定性验收门禁，请在当前原会话与同一隔离目录内直接修复以下问题：\n\n"
-            + "\n".join(issues)
-            + "\n\n修复完成后请重新输出符合原契约的结果。"
-        )
-
-    def _run_supervised_sandbox_rounds(
-        self,
-        *,
-        target: str,
-        sb_root: Path,
-        sb_meta: dict[str, Any],
-        ws: Path,
-        initial_prompt: str,
-        schema: dict[str, Any] | None,
-        output_mode: str,
-        model: str | None,
-        depth: str,
-        extra_read_paths: tuple[Path, ...],
-        image_paths: tuple[Path, ...],
-        initial_resume_sid: str | None,
-        touch_files: list[str],
-        forbidden_files: list[str],
-        verbatim_locks: list[str],
-        verify_cmds: list[str],
-        max_auto_fix: int,
-        timeout_sec: int,
-        progress_cb=None,
-    ) -> dict[str, Any]:
-        """在隔离沙箱内执行首轮调用 + 最多 max_auto_fix 轮确定性硬门禁自动打回（带环境死卡与无进展熔断）。"""
-        exec_cwd = Path(str(sb_meta.get("exec_cwd") or sb_root)).resolve()
-        primary_root = Path(str(sb_meta.get("primary_root") or sb_root)).resolve()
-
-        curr_prompt = initial_prompt
-        curr_resume = initial_resume_sid
-        total_duration_ms = 0
-        bounces_used = 0
-        prev_err_sig = ""
-        circuit_breaker = ""
-        round_traces: list[dict[str, Any]] = []
-        last_run: PeerRunResult | None = None
-        last_cs: dict[str, Any] = {}
-        last_scope: dict[str, Any] = {}
-        last_verify: dict[str, Any] = {}
-
-        while True:
-            attempt_idx = bounces_used + 1
-            if progress_cb is not None:
-                progress_cb(f"driver_round_{attempt_idx}", f"呼叫 {target} 执行第 {attempt_idx} 轮隔离施工")
-            run: PeerRunResult = self.drivers[target].invoke(
-                workspace=exec_cwd,
-                prompt=curr_prompt,
-                schema=schema,
-                sandbox="workspace-write",
-                model=model,
-                depth=depth,
-                extra_read_paths=extra_read_paths,
-                image_paths=image_paths,
-                persist_thread=True,
-                resume_session_id=curr_resume,
-                timeout_sec=timeout_sec,
-            )
-            last_run = run
-            total_duration_ms += run.duration_ms
-            if run.session_id:
-                curr_resume = run.session_id
-
-            if load_sandbox_metadata(sb_root) != sb_meta:
-                raise ValueError("执行期间隔离区元数据已变化")
-            last_cs = compute_sandbox_changeset(sb_root, sb_meta)
-            last_scope = check_file_scope_and_locks(
-                sb_root,
-                last_cs,
-                primary_root=primary_root,
-                workspace=ws,
-                touch_files=touch_files,
-                forbidden_files=forbidden_files,
-                verbatim_locks=verbatim_locks,
-            )
-            if progress_cb is not None and verify_cmds:
-                progress_cb(f"verify_round_{attempt_idx}", f"在 Seatbelt 隔离沙箱内执行 {len(verify_cmds)} 条硬验收命令")
-            last_verify = run_isolated_verify_cmds(
-                sb_root,
-                verify_cmds,
-                meta=sb_meta,
-                home=self.paths.home,
-                timeout_sec=min(180, max(20, timeout_sec)),
-            )
-
-            pushback_txt = str((run.structured or {}).get("pushback") or "").strip() if output_mode == "code" else ""
-            expect_file_edits = bool(touch_files or verify_cmds) and output_mode == "code"
-            empty_change = expect_file_edits and not last_cs["modified_or_added"] and not last_cs["deleted"]
-            gate_passed = last_scope["passed"] and last_verify["passed"] and not empty_change and not pushback_txt
-
-            round_traces.append({
-                "attempt": attempt_idx,
-                "duration_ms": run.duration_ms,
-                "changed_files_count": len(last_cs["modified_or_added"]) + len(last_cs["deleted"]),
-                "scope_ok": last_scope["scope_ok"],
-                "locks_ok": last_scope["locks_ok"],
-                "verify_passed": last_verify["passed"],
-                "has_pushback": bool(pushback_txt),
-                "gate_passed": gate_passed,
-            })
-
-            if pushback_txt:
-                circuit_breaker = "architectural_pushback"
-                break
-            if gate_passed:
-                break
-            if last_verify.get("failure_kind") == "env_blocked":
-                circuit_breaker = "env_blocked"
-                break
-            curr_sig = "|".join([
-                str(last_verify.get("error_signature") or ""),
-                ",".join(last_scope.get("forbidden_hits") or []),
-                ",".join(last_scope.get("out_of_scope_hits") or []),
-                ",".join(last_scope.get("missing_verbatim_locks") or []),
-                "empty" if empty_change else "",
-            ])
-            if prev_err_sig and curr_sig == prev_err_sig:
-                circuit_breaker = "identical_error_no_progress"
-                break
-            if bounces_used >= max_auto_fix:
-                circuit_breaker = "budget_exhausted"
-                break
-
-            prev_err_sig = curr_sig
-            bounces_used += 1
-            curr_prompt = self._format_gate_bounce_prompt(
-                round_no=bounces_used,
-                scope_locks=last_scope,
-                verify_report=last_verify,
-                empty_change=empty_change,
-            )
-
-        assert last_run is not None
-        final_pushback = str((last_run.structured or {}).get("pushback") or "").strip() if output_mode == "code" else ""
-        gate_all_ok = (
-            last_scope["passed"]
-            and last_verify["passed"]
-            and not final_pushback
-            and not (
-                bool(touch_files or verify_cmds)
-                and output_mode == "code"
-                and not last_cs["modified_or_added"]
-                and not last_cs["deleted"]
-            )
-        )
-        return {
-            "run": last_run,
-            "changeset": last_cs,
-            "gate_report": {
-                "passed": gate_all_ok,
-                "auto_bounces_used": bounces_used,
-                "circuit_breaker": circuit_breaker,
-                "scope_and_locks": last_scope,
-                "verification": last_verify,
-                "round_traces": round_traces,
-            },
-            "total_duration_ms": total_duration_ms,
-        }
 
     @_sandbox_operation
     def peer_delegate(
@@ -2898,7 +2732,8 @@ class BridgeService:
             chosen_schema = DELEGATE_CODE_SCHEMA
 
         all_ro_extras = self._driver_extra_read_paths(target, linked, extras)
-        supervised = self._run_supervised_sandbox_rounds(
+        supervised = run_supervised_rounds(
+            self.drivers[target], self.paths.home,
             target=target,
             sb_root=sb_root,
             sb_meta=sb_meta,
@@ -2961,7 +2796,7 @@ class BridgeService:
             f"硬门禁已通过（自动打回修补 {bounces_used} 轮，剩余自动返工额度 {rem_budget} 轮）。"
             "请核对 delivery.assumptions、required_cases 与用户方案意图：若发现遗漏且剩余额度 > 0，直接调用 "
             f"peer_iterate(task_slug='{slug}', is_auto_review=True, feedback='...') 让 {self._label(target)} 补齐；"
-            f"若已完全符合方案，请用自然中文向用户汇报并请示是否调用 peer_apply(action='apply', task_slug='{slug}') 合入。"
+            + _review_hint(slug)
             if gate_report["passed"] else
             f"硬门禁未完全通过（circuit_breaker={gate_report['circuit_breaker'] or 'none'}，已自动尝试 {bounces_used} 轮）。"
             f"请查看 gate_report 与 pushback，可调用 peer_iterate(task_slug='{slug}', feedback='...') 继续指导修复或向用户说明卡点。"
@@ -3126,7 +2961,8 @@ class BridgeService:
             )
             chosen_schema = DELEGATE_CODE_SCHEMA
 
-        supervised = self._run_supervised_sandbox_rounds(
+        supervised = run_supervised_rounds(
+            self.drivers[target], self.paths.home,
             target=target,
             sb_root=sb_root,
             sb_meta=sb_meta,
@@ -3214,7 +3050,7 @@ class BridgeService:
             "changeset": changeset,
             "delivery": run.structured,
             "prose_output": run.raw_text if norm_mode == "prose" else None,
-            "apply_hint": (f"第 {next_round} 轮隔离施工已完成。用户确认后可调用 peer_apply(action='apply', task_slug='{slug}') 安全合入。"
+            "apply_hint": (_review_hint(slug)
                            if gate_report["passed"] else "硬门禁未通过，请先核对失败原因。"),
         }
         return self._attach_pulse(payload, ws, linked)
@@ -3229,39 +3065,32 @@ class BridgeService:
         force: bool = False,
         cleanup: bool = True,
         verify_timeout_sec: int = 120,
+        review_token: str | None = None,
         _resources=None,
     ) -> dict[str, Any]:
-        """管理隔离施工单收口：list（查看在途/可撤回工单）、apply（沙箱预追平+合体测试+0600备份合入）、discard（丢弃）、undo（无损撤回）、gc（清理过期备份与缓存）。"""
+        """管理工单。preview 只读，apply 可携带上次确认的 review_token。"""
         ws = self._resolve_workspace(workspace)
         linked = self._linked_for(ws)
         norm_act = str(action or "list").strip().lower()
-        if norm_act not in ("list", "apply", "discard", "undo", "gc"):
-            raise ValueError(f"action 必须为 list / apply / discard / undo / gc，收到：{action!r}")
+        if norm_act not in ("list", "preview", "apply", "discard", "undo", "gc"):
+            raise ValueError(f"未知工单操作：{action!r}")
+        if review_token is not None and (norm_act != "apply" or force or not review_token):
+            raise ValueError("review_token 仅用于非强制 apply，不能为空")
+        if force and norm_act == "preview":
+            raise ValueError("预览不能强制覆盖")
 
         if norm_act == "gc":
             stats = self._run_storage_gc(ws, linked)
             return self._attach_pulse({"action": "gc", "workspace": str(ws), **stats}, ws, linked)
 
         if norm_act == "list":
-            heads = self.ledger.list_delegation_heads(ws, linked_workspaces=linked, include_closed=True, limit=20)
-            items = []
-            for h in heads:
-                snap = h.get("snapshot") or {}
-                ver = h.get("verify_report") or {}
-                items.append({
-                    "task_slug": h.get("task_slug") or h["id"],
-                    "exchange_id": h["id"],
-                    "status": h["status"],
-                    "round_index": h.get("round_index", 1),
-                    "target_runtime": h["target_runtime"],
-                    "gate_passed": ver.get("passed"),
-                    "changed_files": snap.get("changed_files") or [],
-                    "can_undo": bool(h["status"] == "applied" and h.get("undo_bundle_path")
-                                     and (Path(h["undo_bundle_path"]) / "manifest.json").is_file()),
-                    "created_iso": h["created_iso"],
-                    "summary_evidence": fence_untrusted_history(h.get("summary") or ""),
-                })
-            return self._attach_pulse({"action": "list", "workspace": str(ws), "tasks": items}, ws, linked)
+            heads = self.ledger.list_delegation_heads(
+                ws, linked_workspaces=linked, include_closed=True, active_first=True, limit=21,
+            )
+            return self._attach_pulse({
+                "action": "list", "workspace": str(ws), "tasks": [_task_card(h) for h in heads[:20]],
+                "has_more": len(heads) > 20,
+            }, ws, linked)
 
         if norm_act == "undo":
             head = self.ledger.resolve_delegation_head(ws, task_slug, linked_workspaces=linked, target_state="applied")
@@ -3283,7 +3112,7 @@ class BridgeService:
                 linked,
             )
 
-        # apply 或 discard
+        # preview / apply / discard
         head = self.ledger.resolve_delegation_head(ws, task_slug, linked_workspaces=linked, target_state="active")
         slug = head.get("task_slug") or head["id"]
         sb_str = str(head.get("worktree_path") or "")
@@ -3312,17 +3141,23 @@ class BridgeService:
                 linked,
             )
 
-        # action == "apply"
+        preview = norm_act == "preview"
         spec = head.get("spec") or {}
         verify_cmds = list(spec.get("verify_cmds") or [])
         if head["kind"] != "try_worktree":
             meta = load_sandbox_metadata(sb_root)
-            if head["status"] != "ready" or (head.get("verify_report") or {}).get("passed") is not True:
-                raise ValueError("硬门禁未通过，请返工后再合入")
             if not meta or not head.get("worktree_digest"):
                 raise ValueError("工单缺少沙箱元数据或验收指纹，拒绝降级合入")
             if Path(meta["primary_root"]).resolve() != (find_git_root(ws) or ws).resolve():
                 raise ValueError("合入目标与当前工作区不符")
+            if head["status"] != "ready" or (head.get("verify_report") or {}).get("passed") is not True:
+                if preview:
+                    return self._attach_pulse({
+                        "action": "preview", **_task_card(head), "can_apply": False,
+                        "reason": "验收未通过，请查看失败原因并在隔离区返工。",
+                        "circuit_breaker": (head.get("verify_report") or {}).get("circuit_breaker"),
+                    }, ws, linked)
+                raise ValueError("硬门禁未通过，请返工后再合入")
             apply_res = pre_rebase_and_apply_sandbox(
                 sb_root,
                 backups_dir=self.paths.backups_dir,
@@ -3333,9 +3168,20 @@ class BridgeService:
                 force=force,
                 verify_timeout_sec=verify_timeout_sec,
                 expected_digest=head["worktree_digest"],
+                preview=preview,
+                review_token=review_token,
+                contract=spec,
             )
+            if preview:
+                return self._attach_pulse({
+                    "action": "preview", "task_slug": slug, "exchange_id": head["id"],
+                    "round_index": head["round_index"], "status": head["status"],
+                    "gate_passed": True, **apply_res,
+                }, ws, linked)
             undo_bundle = str(apply_res.get("undo_bundle_path") or "")
         else:
+            if preview or review_token is not None:
+                raise ValueError("旧版试改单不支持绑定预览，请核对原始差异或使用 peer_delegate 重新派单")
             # 兼容无 sandbox_meta 的旧版 try_worktree 记录
             repo_root = find_git_root(ws)
             if repo_root is None:
@@ -3840,7 +3686,7 @@ class BridgeService:
             "changed_files": sorted([*last_cs["modified_or_added"], *last_cs["deleted"]]),
             "diff_excerpt": last_cs["diff_excerpt"][:4500],
             "apply_hint": "硬门禁未通过，请先核对失败原因。" if not all_passed else (
-                f"主目录零修改。用户确认后调用 peer_apply(action='apply', task_slug='{slug}') 仅合入干净源码并当场彻底清除隔离沙箱与全部临时截图；"
+                _review_hint(slug) +
                 f"如需微调细节可调用 peer_iterate(task_slug='{slug}', feedback='...')。"
             ),
         }
