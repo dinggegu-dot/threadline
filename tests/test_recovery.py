@@ -1,0 +1,118 @@
+"""真实进程在替换文件后、SQLite 提交前退出，验证重启后的可恢复性。"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from test_v5_supervised_delegation import _ScriptedSandboxDriver
+from threadline.config import BridgePaths
+from threadline.review_view import render_review
+from threadline.service import BridgeService
+from threadline.sandbox import prune_threadline_storage
+
+
+_INTERRUPT = """
+import os, sys
+from pathlib import Path
+from threadline.config import BridgePaths
+from threadline.service import BridgeService
+
+root = Path(sys.argv[1])
+paths = BridgePaths.detect(home=root, ledger_dir=root / "state")
+svc = BridgeService(paths=paths)
+svc.ledger.update_exchange_status = lambda *a, **kw: os._exit(90)
+svc.peer_apply(root / "project", action=sys.argv[2], task_slug=sys.argv[3])
+"""
+
+
+class InterruptedWriteTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.ws = self.root / "project"
+        self.ws.mkdir()
+        self.path = self.ws / "note"
+        self.path.write_text("original")
+        self.paths = BridgePaths.detect(home=self.root, ledger_dir=self.root / "state")
+
+        def edit(cwd, _):
+            (cwd / "note").write_text("edited")
+            return {}
+
+        driver = _ScriptedSandboxDriver("codex", [edit])
+        self.svc = BridgeService(paths=self.paths, codex_driver=driver)
+        ticket = self.svc.peer_delegate(self.ws, "edit", task_slug="note")
+        self.box = Path(ticket["sandbox_root"])
+        self.ident = ticket["exchange_id"]
+
+    def interrupt(self, action):
+        child = subprocess.run(
+            [sys.executable, "-B", "-c", _INTERRUPT, str(self.root), action, self.ident],
+            cwd=Path(__file__).resolve().parents[1], timeout=20, capture_output=True,
+            env={**os.environ, "HOME": str(self.root), "THREADLINE_HOME": str(self.root)},
+        )
+        self.assertEqual(child.returncode, 90, child.stderr)
+        [bundle] = self.paths.backups_dir.glob("undo-*")
+        marker = bundle / ".recovery-required"
+        self.assertTrue(marker.is_file())
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(marker.read_text())["operation"], action)
+        stats = prune_threadline_storage(
+            worktrees_dir=self.paths.worktrees_dir, backups_dir=self.paths.backups_dir,
+            runs_dir=self.paths.runs_dir, max_undo_per_project=0, max_undo_age_hours=0,
+        )
+        self.assertEqual(stats["removed_backups"], 0)
+        self.assertEqual((bundle / "files/note").read_text(), "original")
+        listing = self.svc.peer_apply(self.ws)
+        [task] = listing["tasks"]
+        self.assertFalse(task["can_undo"])
+        self.assertEqual(task["next_action"], "inspect_recovery")
+        self.assertEqual(task["recovery_path"], str(bundle))
+        self.assertIn(str(bundle), render_review(listing))
+        self.assertIn("人工核对", render_review(listing))
+        return bundle
+
+    def test_interrupted_apply_survives_rotation_and_blocks_retry(self):
+        bundle = self.interrupt("apply")
+        self.assertEqual(self.path.read_text(), "edited")
+        preview = self.svc.peer_apply(self.ws, action="preview")
+        self.assertFalse(preview["can_apply"])
+        self.assertEqual(preview["recovery_path"], str(bundle))
+        self.assertNotIn("review_token", preview)
+        (bundle / "manifest.json").write_text("{")
+        for action in ("apply", "discard"):
+            with self.assertRaisesRegex(ValueError, "人工核对"):
+                self.svc.peer_apply(self.ws, action=action, force=True)
+        with self.assertRaisesRegex(ValueError, "人工核对"):
+            self.svc.peer_iterate(self.ws, "retry")
+        self.assertTrue(self.box.exists())
+
+    def test_interrupted_undo_protects_both_versions(self):
+        self.svc.peer_apply(self.ws, action="apply")
+        bundle = self.interrupt("undo")
+        self.assertEqual(self.path.read_text(), "original")
+        [prior] = bundle.glob(".rollback-*/note")
+        self.assertEqual(prior.read_text(), "edited")
+        with self.assertRaisesRegex(ValueError, "人工核对"):
+            self.svc.peer_apply(self.ws, action="undo", force=True)
+        self.assertTrue(prior.is_file())
+
+    def test_explicit_retention_renews_the_orphan_cleanup_window(self):
+        old = time.time() - 13 * 3600
+        os.utime(self.box, (old, old))
+        result = self.svc.peer_apply(self.ws, action="apply", cleanup=False)
+        self.assertTrue(result["applied"])
+        self.assertFalse(result["sandbox_cleaned"])
+        self.assertTrue(self.box.is_dir())
+        self.svc.peer_apply(self.ws, action="gc")
+        self.assertTrue(self.box.is_dir())
+        os.utime(self.box, (old, old))
+        self.svc.peer_apply(self.ws, action="gc")
+        self.assertFalse(self.box.exists())
+        self.assertTrue(self.svc.peer_apply(self.ws, action="undo")["undone"])
+        self.assertEqual(self.path.read_text(), "original")

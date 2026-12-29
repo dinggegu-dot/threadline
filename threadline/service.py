@@ -22,6 +22,7 @@ from . import (
     normalize_task_slug,
     runtime_label,
 )
+from . import recovery
 from .ast_slicer import build_smart_context_slices, detect_sandbox_env_manifest
 from .config import (
     BridgePaths,
@@ -285,19 +286,26 @@ class BridgeService:
 
     def _finish_transition(
         self, payload: dict, ws: Path, linked: tuple[Path, ...], *, sandbox: Path | None = None,
+        retain: bool = False,
     ) -> dict:
         """文件和状态已经一致。后续清理故障必须返回原始结果，防止用户重复操作。"""
         warnings = list(payload.get("cleanup_warnings") or [])
         if sandbox is not None:
             try:
-                remove_isolated_sandbox(ws, sandbox)
+                if retain:
+                    # 主动保留时从本次合入重新计算闲置时间，避免同次 GC 立即删除。
+                    os.utime(sandbox, follow_symlinks=False)
+                else:
+                    remove_isolated_sandbox(ws, sandbox)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                warnings.append(f"工单已结单，隔离区未完全清理，请核对：{sandbox}")
-            payload["sandbox_cleaned"] = not sandbox.exists()
+                detail = "未能延长隔离区保留期" if retain else "隔离区未完全清理"
+                warnings.append(f"工单已结单，{detail}，请核对：{sandbox}")
         try:
-            self._run_storage_gc(ws, linked)
+            self._run_storage_gc(ws, linked, preserve=sandbox if retain else None)
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             warnings.append("工单已结单，旧数据清理未完成。可稍后调用 peer_apply(action='gc')。")
+        if sandbox is not None:
+            payload["sandbox_cleaned"] = not sandbox.exists()
         try:
             self._attach_pulse(payload, ws, linked)
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
@@ -306,10 +314,14 @@ class BridgeService:
             payload["cleanup_warnings"] = warnings
         return payload
 
-    def _run_storage_gc(self, ws: Path, linked: tuple[Path, ...] = ()) -> dict[str, int]:
+    def _run_storage_gc(
+        self, ws: Path, linked: tuple[Path, ...] = (), *, preserve: Path | None = None,
+    ) -> dict[str, int]:
         """执行全链路有界环形垃圾回收：清悬空沙箱/截图、淘汰超额(>3)或超期(>24h)备份、裁日志并截断 SQLite WAL。"""
         # GC 扫描的是全局目录，必须保护所有项目的活跃单，不能只取当前项目最近几条。
         active_sbs = self.ledger.active_sandbox_paths()
+        if preserve is not None:
+            active_sbs.add(str(preserve))
         try:
             fs_stats = prune_threadline_storage(
                 worktrees_dir=self.paths.worktrees_dir,
@@ -1700,7 +1712,7 @@ class BridgeService:
             )
             result = {"action": "apply", "exchange_id": ex["id"], "worktree_cleaned": False, **apply_res}
             if apply_res.get("applied"):
-                self._finish_transition(result, ws, linked, sandbox=wt_path if cleanup else None)
+                self._finish_transition(result, ws, linked, sandbox=wt_path, retain=not cleanup)
                 result["worktree_cleaned"] = result.get("sandbox_cleaned", False)
             return result
 
@@ -2317,6 +2329,7 @@ class BridgeService:
         stack_id = ""
         if stack_on and stack_on.strip():
             stack_head = self.ledger.resolve_delegation_head(ws, stack_on.strip(), linked_workspaces=linked, target_state="active")
+            recovery.require_resolved(recovery.pending(self.paths.backups_dir).get(stack_head["id"]))
             if stack_head["status"] != "ready" or (stack_head.get("verify_report") or {}).get("passed") is not True:
                 raise ValueError("前序工单未通过硬门禁，不能堆叠施工")
             st_wt = str(stack_head.get("worktree_path") or "")
@@ -2646,6 +2659,7 @@ class BridgeService:
         linked = self._linked_for(ws)
 
         parent = self.ledger.resolve_delegation_head(ws, task_slug, linked_workspaces=linked, target_state="active")
+        recovery.require_resolved(recovery.pending(self.paths.backups_dir).get(parent["id"]))
         slug = parent.get("task_slug") or parent["id"]
         sb_str = str(parent.get("worktree_path") or "")
         if not sb_str or not Path(sb_str).is_dir():
@@ -2889,8 +2903,15 @@ class BridgeService:
                 ws, linked_workspaces=linked, include_closed=True, active_first=True, limit=21,
                 offset=offset, summary_only=True,
             )
+            pending = recovery.pending(self.paths.backups_dir)
+            tasks = []
+            for head in heads[:20]:
+                card = _task_card(head)
+                if head["id"] in pending:
+                    card.update(recovery.notice(pending[head["id"]]))
+                tasks.append(card)
             return self._attach_pulse({
-                "action": "list", "workspace": str(ws), "tasks": [_task_card(h) for h in heads[:20]],
+                "action": "list", "workspace": str(ws), "tasks": tasks,
                 "has_more": len(heads) > 20, "next_offset": offset + 20 if len(heads) > 20 else None,
             }, ws, linked)
 
@@ -2912,6 +2933,12 @@ class BridgeService:
 
         # preview / apply / discard
         head = self.ledger.resolve_delegation_head(ws, task_slug, linked_workspaces=linked, target_state="active")
+        pending_bundle = recovery.pending(self.paths.backups_dir).get(head["id"])
+        if pending_bundle and norm_act == "preview":
+            return self._attach_pulse({
+                "action": "preview", **_task_card(head), "can_apply": False, **recovery.notice(pending_bundle),
+            }, ws, linked)
+        recovery.require_resolved(pending_bundle)
         slug = head.get("task_slug") or head["id"]
         sb_str = str(head.get("worktree_path") or "")
         if not sb_str or not Path(sb_str).is_dir():
@@ -2991,7 +3018,7 @@ class BridgeService:
             "sandbox_cleaned": False, **apply_res,
         }
         if apply_res.get("applied"):
-            return self._finish_transition(result, ws, linked, sandbox=sb_root if cleanup else None)
+            return self._finish_transition(result, ws, linked, sandbox=sb_root, retain=not cleanup)
         return self._attach_pulse(result, ws, linked)
 
     # ------------------------------------------------------------------

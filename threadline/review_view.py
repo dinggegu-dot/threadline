@@ -21,6 +21,7 @@ _NEXT = {
     "discard": "核对主目录后，可丢弃工单",
     "undo": "可按工单 ID 撤回",
     "review_legacy_diff": "旧版试改单，核对原始差异或重新派单",
+    "inspect_recovery": "等待写入完成。如已中断，先人工核对恢复包和主目录",
 }
 
 
@@ -48,6 +49,8 @@ def _render_list(payload: dict) -> list[str]:
         status_label = _STATUS.get(status, _text(status) or "待核对")
         if task.get("next_action") == "review_legacy_diff":
             status_label = "旧版试改单"
+        if task.get("recovery_required"):
+            status_label = "待核对恢复包"
         item_id = _text(task.get("exchange_id"))
         lines.extend(["", f"{status_label} · {_text(task.get('task_slug')) or item_id}"])
         detail = [part for part in (
@@ -60,6 +63,8 @@ def _render_list(payload: dict) -> list[str]:
         next_step = _next(task)
         if next_step:
             lines.append(f"  下一步  {next_step}")
+        if task.get("recovery_path"):
+            lines.append(f"  恢复包  {_text(task['recovery_path'])}")
     if any(task.get("next_action") == "preview" for task in tasks):
         lines.extend(["", "用 review <工单 ID> 查看指定工单，保留原工作区参数。"])
     if not tasks and not payload.get("has_more"):
@@ -93,6 +98,8 @@ def _render_preview(payload: dict) -> list[str]:
         lines.append(details)
     if payload.get("reason"):
         lines.append(_text(payload["reason"]))
+    if payload.get("recovery_path"):
+        lines.append(f"恢复包  {_text(payload['recovery_path'])}")
     if payload.get("circuit_breaker"):
         lines.append(f"验收中止原因  {_text(payload['circuit_breaker'])}")
 

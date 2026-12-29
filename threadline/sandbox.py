@@ -20,6 +20,7 @@ import tempfile
 import time
 from typing import Any, Callable, Iterable
 
+from . import recovery
 from .scope import normalize_scope_pattern as _normalize_scope_pattern, path_matches_pattern as _path_matches_pattern
 from .file_clone import copy_entry_cow as _copy_entry_cow
 from .file_transaction import (RecoveryRequired, checked_path, commit_files, file_hash,
@@ -935,6 +936,7 @@ def _commit_plan(plan: MergePlan, sources: dict[str, Path | None], meta: dict, b
     if any(Path(label).name != label for label in (task_slug, exchange_id)):
         raise ValueError("非法备份标识")
     with storage_lock(backups_dir):
+        recovery.require_resolved(recovery.pending(backups_dir).get(exchange_id))
         if load_sandbox_metadata(sb_root) != meta:
             raise ValueError("沙箱元数据已变化")
         final_modes: dict[str, int] = {}
@@ -986,6 +988,8 @@ def _commit_plan(plan: MergePlan, sources: dict[str, Path | None], meta: dict, b
                 "deleted_files": deleted_files,
                 "created_dirs": sorted(created_dirs, key=lambda x: len(Path(x).parts)),
             })
+            # 原件和清单齐全后、第一次修改主目录前先保护恢复包。
+            recovery.begin(bundle_dir, "apply")
 
         try:
             files_store.mkdir(mode=0o700)
@@ -993,13 +997,14 @@ def _commit_plan(plan: MergePlan, sources: dict[str, Path | None], meta: dict, b
                          expected_modes=plan.current_modes,
                          after_write=(lambda: record_apply(str(bundle_dir))) if record_apply else None)
         except RecoveryRequired:
-            (bundle_dir / ".recovery-required").touch(mode=0o600)
             raise
         except BaseException:
             shutil.rmtree(bundle_dir)
             raise
+        warnings = recovery.finish(bundle_dir)
 
     return {
+        **({"cleanup_warnings": warnings} if warnings else {}),
         "applied": True,
         "pre_rebased": bool(plan.drift and not force),
         "main_drifted_files": plan.drift,
@@ -1044,6 +1049,8 @@ def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: boo
     ws_root = ws_git.resolve() if ws_git is not None else ws_resolved
     if ws_root != primary_root:
         raise ValueError(f"拒绝跨项目执行撤回：备份归属 {primary_root}，当前工作区 {ws_resolved}")
+    if recovery.protected(bundle):
+        recovery.require_resolved(bundle)
 
     post_hashes: dict[str, str] = dict(manifest.get("post_apply_hashes") or {})
     post_modes = manifest.get("post_apply_modes")
@@ -1080,16 +1087,20 @@ def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: boo
                 raise ValueError(f"合入后文件权限已修改，拒绝覆盖撤回：{rel}")
         expected[rel] = current
 
-    scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=bundle.parent))
+    scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=bundle))
     try:
-        commit_files(primary_root, files, scratch, expected, expected_modes=None if force else post_modes,
-                     after_write=record_undo)
+        commit_files(
+            primary_root, files, scratch, expected,
+            before_write=lambda saved: recovery.begin(bundle, "undo", rollback=scratch, saved=saved),
+            expected_modes=None if force else post_modes, after_write=record_undo,
+        )
     except RecoveryRequired:
         raise
     except BaseException:
+        recovery.finish(bundle)
         shutil.rmtree(scratch)
         raise
-    warnings = []
+    warnings = recovery.finish(bundle) if not consume_bundle else []
     for directory in ([scratch, bundle] if consume_bundle else [scratch]):
         try:
             shutil.rmtree(directory)
@@ -1154,7 +1165,7 @@ def prune_threadline_storage(
         patch_files: list[tuple[float, Path]] = []
         for item in list(backups_dir.iterdir()):
             try:
-                if item.is_symlink() or (item / ".recovery-required").exists():
+                if item.is_symlink() or recovery.protected(item):
                     continue
                 if item.is_dir() and item.name.startswith("undo-"):
                     mf = item / "manifest.json"
