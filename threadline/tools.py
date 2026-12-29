@@ -410,5 +410,7 @@ def invoke_tool(service: Any, name: str, args: dict[str, Any]) -> dict[str, Any]
 
 def operation_failed(payload: dict[str, Any]) -> bool:
     """成功查询到阻塞原因属于有效预览。已要求写入但未生效应向脚本报告失败。"""
+    if payload.get("action") == "preview":
+        return False
     return (payload.get("applied") is False or payload.get("undone") is False
-            or payload.get("discarded") is False or payload.get("status") == "failed")
+            or payload.get("discarded") is False or payload.get("status") in ("failed", "needs_revision"))

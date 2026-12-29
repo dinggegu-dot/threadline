@@ -58,7 +58,7 @@ from .sandbox import (
 )
 from .supervision import run_supervised_rounds
 from .visual_probe import NoPreviewEntry, capture_visual_reality
-from .worker import read_recent_run_events, spawn_detached_job
+from .worker import finish_job, read_recent_run_events, spawn_detached_job
 
 
 AUDIT_SCHEMA: dict[str, Any] = {
@@ -556,29 +556,14 @@ class BridgeService:
             try:
                 res = fn()
                 dur = int((time.monotonic() - started) * 1000)
-                ex_id = str(res.get("exchange_id") or res.get("panel_exchange_id") or "")
-                self.ledger.update_job(
-                    job_id,
-                    status="completed",
-                    result_exchange_id=ex_id,
-                    result=res,
-                    duration_ms=dur,
-                    stage="completed",
-                )
-                self.ledger.post_message(
-                    ws,
-                    from_runtime=target_runtime.split(",")[0] or "system",
-                    to_runtime=self.host_runtime,
-                    subject=f"异步任务 {job_id} ({kind}) 已完成",
-                    body=f"结果已落入账本 {ex_id}（耗时 {dur}ms），调用 peer_jobs(action='get', job_id='{job_id}') 查看完整报告。",
-                    related_exchange_id=ex_id,
-                )
+                finish_job(self.ledger, job, res, dur)
             except DriverInvocationError as exc:
                 dur = int((time.monotonic() - started) * 1000)
                 self.ledger.update_job(
                     job_id,
                     status="failed",
-                    error={"code": exc.code, "message": str(exc), "detail": exc.detail},
+                    error={"code": exc.code, "message": redact_secrets(str(exc))[0][:1600],
+                           "detail": redact_secrets(str(exc.detail))[0][:1600]},
                     duration_ms=dur,
                     stage="failed",
                 )
@@ -587,7 +572,7 @@ class BridgeService:
                 self.ledger.update_job(
                     job_id,
                     status="failed",
-                    error={"code": type(exc).__name__, "message": str(exc)},
+                    error={"code": type(exc).__name__, "message": redact_secrets(str(exc))[0][:1600]},
                     duration_ms=dur,
                     stage="failed",
                 )
@@ -1667,12 +1652,15 @@ class BridgeService:
                 try:
                     panelists.append(fut.result())
                 except DriverInvocationError as exc:
-                    errors.append({"runtime": rt, "label": self._label(rt), "code": exc.code, "message": str(exc)})
+                    errors.append({"runtime": rt, "label": self._label(rt), "code": exc.code, "message": redact_secrets(str(exc))[0][:1600]})
                 except Exception as exc:
-                    errors.append({"runtime": rt, "label": self._label(rt), "code": type(exc).__name__, "message": str(exc)})
+                    errors.append({"runtime": rt, "label": self._label(rt), "code": type(exc).__name__, "message": redact_secrets(str(exc))[0][:1600]})
 
         order_idx = {rt: idx for idx, rt in enumerate(targets)}
         panelists.sort(key=lambda item: order_idx.get(item.get("audited_by") or item.get("optimized_by") or "", 99))
+
+        errors.sort(key=lambda item: order_idx[item["runtime"]])
+        status = "failed" if not panelists else "partial" if errors else "completed"
 
         file_counter: Counter[str] = Counter()
         file_by_runtime: dict[str, list[str]] = {}
@@ -1710,15 +1698,15 @@ class BridgeService:
                 file_counter[ef] += 1
                 file_by_runtime.setdefault(ef, []).append(rt)
 
-        consensus_hotspots = [f for f, cnt in file_counter.most_common(10) if cnt >= (2 if len(panelists) >= 2 else 1)]
+        consensus_hotspots = [f for f, cnt in file_counter.most_common(10) if cnt >= 2]
         divergent_hotspots = (
             [{"file": f, "flagged_only_by": file_by_runtime[f][0]} for f, cnt in file_counter.most_common(10) if cnt == 1]
             if len(panelists) >= 2 else []
         )
         verdict_set = set(verdicts.values())
         verdict_agreement = (
-            "single" if len(verdicts) <= 1 else ("unanimous" if len(verdict_set) == 1 else "split")
-        ) if mode == "audit" else None
+            "single" if len(verdicts) == 1 else ("unanimous" if len(verdict_set) == 1 else "split")
+        ) if verdicts else None
 
         synthesis = {
             "mode": mode,
@@ -1755,12 +1743,14 @@ class BridgeService:
 
         payload = {
             "panel_exchange_id": master_ex["id"],
+            "status": status,
             "mode": mode,
             "depth": norm_depth,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "synthesis": synthesis,
             "panelists": panelists,
-            "reply_hint": "每个 panelist 均带有独立 exchange_id，你可对任意一家调用 peer_reply 继续单聊深挖或复核。",
+            "reply_hint": ("可用各端的 exchange_id 调用 peer_reply 继续核对。" if panelists else
+                           "所有对端均未返回结果，请核对 failed_runtimes 后重试。"),
         }
         return self._attach_pulse(payload, ws, linked)
 
@@ -2308,7 +2298,7 @@ class BridgeService:
                 "result_exchange_id": job["result_exchange_id"],
                 "task_evidence": fence_untrusted_history(job["task"]),
                 "recent_events": read_recent_run_events(job.get("run_log_path") or "", limit=12),
-                "result": job["result"] if job["status"] == "completed" else None,
+                "result": (job["result"] or None) if job["status"] in ("completed", "failed") else None,
                 "error": job["error"] if job["status"] == "failed" else None,
             }
 

@@ -252,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         service = BridgeService(host_runtime=runtime, paths=BridgePaths.detect(ledger_dir=state))
         payload = invoke_tool(service, COMMANDS[cmd], {k: v for k, v in args.items() if v is not None})
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1 if operation_failed(payload) or payload.get("status") == "needs_revision" else 0
+        return 1 if operation_failed(payload) else 0
     except (KeyError, ValueError, TypeError, RuntimeError, OSError, OverflowError,
             sqlite3.Error, subprocess.SubprocessError) as exc:
         code = exc.code if isinstance(exc, DriverInvocationError) else type(exc).__name__

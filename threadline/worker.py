@@ -16,6 +16,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -24,6 +25,8 @@ from typing import Any, Iterator
 
 from .config import BridgePaths, atomic_write_private_json, redact_secrets
 from .drivers import DriverInvocationError
+from .ledger import BridgeLedger
+from .tools import operation_failed
 
 
 _WRITE_JOB_KINDS = frozenset({"delegate", "iterate", "try_worktree", "elevate"})
@@ -164,6 +167,36 @@ def spawn_detached_job(
     return int(proc.pid), log_path
 
 
+def finish_job(ledger: BridgeLedger, job: dict, result: dict, duration_ms: int, *,
+               log_path: Path | None = None) -> int:
+    """进程和线程共用的终态。保留未通过验收的报告及 ID，供用户继续返工。"""
+    job_id = job["job_id"]
+    ex_id = str(result.get("exchange_id") or result.get("panel_exchange_id") or "")
+    failed = operation_failed(result)
+    status = "failed" if failed else "completed"
+    detail = result.get("status")
+    stage = detail if detail in ("partial", "needs_revision") else status
+    label = {"partial": "部分完成", "needs_revision": "待返工", "failed": "失败", "completed": "已完成"}[stage]
+    error = {"code": stage, "message": "请查看结果中的验收报告或对端失败原因。"} if failed else None
+    ledger.update_job(job_id, status=status, result_exchange_id=ex_id, result=result, error=error,
+                      duration_ms=duration_ms, stage=stage)
+    if log_path:
+        append_run_event(log_path, stage, f"{label} {ex_id} ({duration_ms}ms)")
+    slug = f" [{result['task_slug']}]" if result.get("task_slug") else ""
+    try:
+        ledger.post_message(
+            Path(job["workspace"]), from_runtime=str(job["target_runtime"]).split(",")[0] or "system",
+            to_runtime=job["source_runtime"], subject=f"后台任务 {job_id}{slug} ({job['kind']}) {label}",
+            body=f"耗时 {duration_ms}ms。用 peer_jobs(action='get', job_id='{job_id}') 查看结果 {ex_id}。",
+            related_exchange_id=ex_id,
+        )
+    except (OSError, ValueError, sqlite3.Error):
+        # 主结果已经持久化。信箱故障不能改写终态或触发第二次执行。
+        if log_path:
+            append_run_event(log_path, "notification_failed", "信箱提醒未送达，可用任务 ID 查询。")
+    return int(failed)
+
+
 def run_worker_from_spec(spec_path: Path) -> int:
     """独立后台 Worker 主入口：读取 spec -> 领并发槽位 -> 调 BridgeService -> 落账与投递脉冲。"""
     from .service import BridgeService
@@ -184,7 +217,6 @@ def run_worker_from_spec(spec_path: Path) -> int:
     job = svc.ledger.get_job(job_id)
     if job is None:
         return 1
-    ws = Path(job["workspace"])
     kind = str(job["kind"])
     started = time.monotonic()
 
@@ -218,26 +250,7 @@ def run_worker_from_spec(spec_path: Path) -> int:
             res = _execute()
 
         dur = int((time.monotonic() - started) * 1000)
-        ex_id = str(res.get("exchange_id") or res.get("panel_exchange_id") or "")
-        slug_label = f" [{res['task_slug']}]" if res.get("task_slug") else ""
-        _progress("completed", f"已完成 -> {ex_id} ({dur}ms)")
-        svc.ledger.update_job(
-            job_id,
-            status="completed",
-            result_exchange_id=ex_id,
-            result=res,
-            duration_ms=dur,
-            stage="completed",
-        )
-        svc.ledger.post_message(
-            ws,
-            from_runtime=str(job["target_runtime"]).split(",")[0] or "system",
-            to_runtime=host_runtime,
-            subject=f"后台任务 {job_id}{slug_label} ({kind}) 已完成",
-            body=f"结果已落入账本 {ex_id}（耗时 {dur}ms），调用 peer_jobs(action='get', job_id='{job_id}') 或 peer_apply 查看。",
-            related_exchange_id=ex_id,
-        )
-        return 0
+        return finish_job(svc.ledger, job, res, dur, log_path=log_path)
     except DriverInvocationError as exc:
         dur = int((time.monotonic() - started) * 1000)
         _progress("failed", f"{exc.code}: {exc}")
