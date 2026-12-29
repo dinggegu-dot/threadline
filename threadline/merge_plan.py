@@ -17,11 +17,34 @@ from .file_metadata import check_creation_metadata, check_replaceable
 from .file_transaction import (
     RecoveryRequired, checked_path, commit_files, file_hash, remove_empty_dirs, replace_file,
 )
-from .git_commands import git as _git
+from .git_commands import changed_paths, git as _git
 
 
 def _digest(value: bytes | None) -> str | None:
     return hashlib.sha256(value).hexdigest() if value is not None else None
+
+
+def _git_names(primary: Path, *args: str) -> set[str]:
+    data = _git(primary, *args, check=True).stdout
+    return {item.decode("utf-8") for item in data.split(b"\0") if item}
+
+
+def _verification_inputs(primary: Path, meta: dict, touched: set[str], drift: list[str],
+                         current: dict[str, str]) -> tuple[set[str], list[str]]:
+    """只为复验临时同步项目文件。尊重 Git 忽略项和派单时明确省略的本地改动。"""
+    paths = set(drift) - touched
+    if meta["kind"] != "git_worktree":
+        return paths, []
+    if paths:
+        visible = _git_names(primary, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+        # 保留已从主目录删除的文件，以便在隔离区临时同步删除。
+        paths = {rel for rel in paths if rel not in current or rel in visible}
+    if meta.get("include_dirty", True):
+        return paths, []
+    omitted = set(changed_paths(primary, meta["base_sha"]))
+    omitted.update(_git_names(primary, "ls-files", "--others", "--exclude-standard", "-z"))
+    omitted.difference_update(touched)
+    return paths - omitted, sorted(omitted)
 
 
 def _read_checked(path: Path, expected: str | None) -> bytes | None:
@@ -64,6 +87,7 @@ class MergePlan:
     targets: list[str]
     modes: dict[str, int]
     conflicts: list[str]
+    unverified: list[str]
     preserved_modes: dict[str, str]
     auto_merged: list[str]
     commands: list[str]
@@ -75,6 +99,12 @@ class MergePlan:
         return self.changes["file_hashes"].get(rel)
 
     def blocked(self) -> dict[str, Any] | None:
+        if self.unverified:
+            return {
+                "unverified_files": self.unverified, "next_action": "redispatch",
+                "reason": "派单时选择不带入未提交改动，无法在当前版本上复验。请先核对列出的文件，"
+                          "或在允许带入改动后重新派单。",
+            }
         if self.conflicts:
             return {
                 "conflict": True, "conflicting_files": self.conflicts,
@@ -121,8 +151,9 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
     drift = sorted(rel for rel in original.keys() | current.keys()
                    if original.get(rel) != current.get(rel) or original_modes.get(rel) != current_modes.get(rel))
     # 无复验和锁定原文时，无关文件只参与确认版本，不在沙箱复刻。
-    sync = bool(not force and (commands or check_locks))
-    if sync and len(drift) > 300:
+    sync = bool(commands or check_locks)
+    inputs, unverified = _verification_inputs(primary, meta, touched, drift, current) if sync else (set(), [])
+    if len(inputs) > 300:
         raise ValueError("主目录变化超过 300 个文件，请重新派单")
     overlay: dict[str, bytes | None] = {}
     conflicts = []
@@ -131,7 +162,7 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
     preserved_modes = {}
     auto_merged = []
     budget = 64 * 1024 * 1024
-    for rel in sorted(touched | (set(drift) if sync else set())):
+    for rel in sorted(touched | inputs):
         dst = checked_path(primary, rel)
         src = checked_path(root, rel)
         if is_forbidden_path(dst, home=home):
@@ -160,7 +191,8 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
                     overlay[rel] = _read_checked(src, incoming)
             if now == incoming:
                 continue
-        if not force and rel in drift:
+        # force 只决定冲突目标的取舍，不得跳过其他文件的同步与验收。
+        if rel in inputs or (not force and rel in drift):
             budget -= dst.stat().st_size if now is not None else 0
             if budget < 0:
                 raise ValueError("预追平内容超过 64 MiB，请重新派单")
@@ -198,7 +230,7 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
     token = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return MergePlan(
         sandbox=root, primary=primary, changes=cs, current=current, current_modes=current_modes,
-        drift=drift, overlay=overlay, targets=targets, modes=modes, conflicts=conflicts,
+        drift=drift, overlay=overlay, targets=targets, modes=modes, conflicts=conflicts, unverified=unverified,
         preserved_modes=preserved_modes, auto_merged=auto_merged, commands=commands, review_token=token,
     )
 

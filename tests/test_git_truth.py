@@ -29,6 +29,25 @@ def _init_git_repo(repo: Path) -> None:
 
 
 class GitTruthTest(unittest.TestCase):
+    def test_changeset_distinguishes_reverted_mtime_from_binary_and_mode_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            _init_git_repo(repo)
+            name = "资产\t二进制\n文件"
+            (repo / name).write_bytes(b"\0before")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "binary"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "core.filemode", "true"], cwd=repo, check=True)
+            index = repo / ".git/index"
+            before = (index.stat().st_mtime_ns, index.read_bytes())
+            os.utime(repo / "app.py", (1000, 1000))
+            (repo / name).write_bytes(b"\0after")
+            self.assertEqual(compute_worktree_changeset(repo, base_sha="HEAD")["modified_or_added"], [name])
+            (repo / "app.py").chmod(0o755)
+            self.assertEqual(compute_worktree_changeset(repo, base_sha="HEAD")["modified_or_added"],
+                             ["app.py", name])
+            self.assertEqual(before, (index.stat().st_mtime_ns, index.read_bytes()))
+
     def test_reading_diffs_does_not_run_external_converters_or_refresh_the_index(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve() / "repo"

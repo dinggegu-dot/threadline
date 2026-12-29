@@ -20,7 +20,19 @@ def git(repo: Path, *args: str, input_bytes: bytes | None = None, check: bool = 
     if args[:1] == ("diff",):
         args = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", *args[1:])
     return subprocess.run(
-        ["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", *args],
+        # 内容改回原状但时间戳不同，diff 仍可能绕过可选锁刷新索引。
+        ["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false",
+         "-c", "diff.autoRefreshIndex=false", *args],
         cwd=str(repo), env={key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV},
         input=input_bytes, capture_output=True, check=check, timeout=timeout,
     )
+
+
+def changed_paths(repo: Path, base: str) -> list[str]:
+    """比对内容及模式，避免 --name-only 把未刷新索引的时间戳变化算成修改。"""
+    diff = git(repo, "diff", "--numstat", "--no-renames", "-z", base)
+    if diff.returncode != 0:
+        raise RuntimeError("无法相对基线提交计算 Git 变更集")
+    # 禁用重命名折叠后每条只有一个路径。路径本身可以包含制表符和换行。
+    return [record.split(b"\t", 2)[2].decode("utf-8")
+            for record in diff.stdout.split(b"\0") if record]

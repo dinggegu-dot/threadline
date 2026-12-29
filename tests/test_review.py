@@ -1,5 +1,6 @@
 """实际文件、SQLite 与替身对端。预览不执行命令、不更改两个工作目录。"""
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -174,6 +175,101 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(result["combined_verify_failed"])
         self.assertNotIn("ONE", self.path.read_text())
         self.assertIn("six", (self.sb / "note").read_text())
+
+    def test_force_can_resolve_content_conflict_but_not_waive_verification(self):
+        dependency = self.ws / "dependency"
+        dependency.write_text("original")
+        with patch("threadline.supervision.run_isolated_verify_cmds", return_value={"passed": True}):
+            self.delegate(verify_cmds=["test command"])
+        dependency.write_text("now incompatible")
+        self.path.write_text("user replacement")
+        self.assertTrue(self.preview()["conflict"])
+
+        def fail(root, *_args, **_kwargs):
+            self.assertEqual((root / "dependency").read_text(), "now incompatible")
+            self.assertIn("ONE", (root / "note").read_text())
+            return {"passed": False}
+
+        with patch.object(sandbox, "run_isolated_verify_cmds", side_effect=fail) as verify:
+            result = self.act("apply", force=True)
+        self.assertFalse(result["applied"])
+        self.assertTrue(result["combined_verify_failed"])
+        verify.assert_called_once()
+        self.assertEqual(self.path.read_text(), "user replacement")
+        self.assertEqual((self.sb / "dependency").read_text(), "original")
+        self.assertFalse(list(self.paths.backups_dir.iterdir()))
+
+    def test_force_cannot_count_a_removed_literal_in_a_stale_copy(self):
+        source = self.ws / "context"
+        source.write_text("important wording")
+        self.delegate(touch_files=["."], verbatim_locks=["important wording"])
+        source.write_text("removed by editor")
+        self.assertFalse(self.preview()["can_apply"])
+        forced = self.act("apply", force=True)
+        self.assertFalse(forced["applied"])
+        self.assertTrue(forced["combined_verify_failed"])
+        self.assertEqual(source.read_text(), "removed by editor")
+        self.assertEqual(self.path.read_text(), self.original)
+
+    def test_real_command_sees_merged_inputs_and_no_ignored_configuration(self):
+        (self.ws / ".gitignore").write_text("ignored.local\n")
+        dep = self.ws / "dependency"
+        dep.write_text("accepted\n")
+        _init_git_repo(self.ws)
+        self.delegate(verify_cmds=["test ! -f ignored.local && grep -qx accepted dependency"], auto_fix_rounds=0)
+        self.assertEqual(self.ticket["status"], "ready")
+        self.path.write_text("preserve on undo")
+        dep.write_text("rejected\n")
+        (self.ws / "ignored.local").write_text("user settings")
+        result = self.act("apply", force=True)
+        self.assertFalse(result["applied"])
+        self.assertEqual(result["verify_report"]["results"][0]["exit_code"], 1)
+        self.assertEqual(self.path.read_text(), "preserve on undo")
+        self.assertEqual((self.sb / "dependency").read_text(), "accepted\n")
+        dep.write_text("accepted\n")
+        self.assertTrue(self.act("apply", force=True)["applied"])
+        self.assertTrue(self.act("undo")["undone"])
+        self.assertEqual(self.path.read_text(), "preserve on undo")
+        self.assertEqual((self.ws / "ignored.local").read_text(), "user settings")
+
+    def test_no_dirty_never_certifies_a_different_version_of_an_unedited_dependency(self):
+        dep = self.ws / "dependency"
+        dep.write_text("committed")
+        _init_git_repo(self.ws)
+        dep.write_text("excluded local changes")
+        with patch("threadline.supervision.run_isolated_verify_cmds", return_value={"passed": True}):
+            self.delegate(verify_cmds=["test command"], include_dirty=False)
+        self.assertEqual((self.sb / dep.name).read_text(), "committed")
+        plan = self.preview()
+        self.assertFalse(plan["can_apply"])
+        self.assertEqual(plan["unverified_files"], ["dependency"])
+        self.assertNotIn("review_token", plan)
+        for force in (True, False):
+            self.assertFalse(self.act("apply", force=force)["applied"])
+        self.assertEqual(self.path.read_text(), self.original)
+        self.assertEqual((self.sb / dep.name).read_text(), "committed")
+        dep.write_text("committed")
+        # 修改时间跨秒时，Git diff 默认会为字节不变的文件重写用户索引。
+        os.utime(dep, (1000, 1000))
+        self.assertTrue(self.preview()["can_apply"])
+
+    def test_reverify_does_not_import_ignored_local_configuration(self):
+        (self.ws / ".gitignore").write_text("ignored.local\n")
+        _init_git_repo(self.ws)
+        (self.ws / "ignored.local").write_text("local settings")
+        with patch("threadline.supervision.run_isolated_verify_cmds", return_value={"passed": True}):
+            self.delegate(verify_cmds=["test command"])
+        (self.ws / "ignored.local").write_text("changed local settings")
+        preview = self.preview()
+        self.assertTrue(preview["can_apply"])
+
+        def verify(cwd, *_args, **_kwargs):
+            self.assertFalse((cwd / "ignored.local").exists())
+            return {"passed": True}
+
+        with patch.object(sandbox, "run_isolated_verify_cmds", side_effect=verify):
+            self.assertTrue(self.act("apply", review_token=preview["review_token"])["applied"])
+        self.assertEqual((self.ws / "ignored.local").read_text(), "changed local settings")
 
     def test_review_redacts_and_fences_text_without_showing_binary(self):
         fake = "sk-" + "z" * 35

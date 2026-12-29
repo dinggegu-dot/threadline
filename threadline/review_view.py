@@ -28,6 +28,7 @@ _NEXT = {
     "undo": "可按工单 ID 撤回",
     "review_legacy_diff": "旧版试改单，核对原始差异或重新派单",
     "inspect_recovery": "等待写入完成。如已中断，先人工核对恢复包和主目录",
+    "redispatch": "核对未带入的本地改动，再重新派单或恢复一致的工作区",
 }
 
 
@@ -112,7 +113,7 @@ def _render_preview(payload: dict) -> list[str]:
         lines.extend(["", "上次验收记录（节选）", _text(payload["gate_evidence"], multiline=True)])
 
     for label, key in (
-        ("禁止改动", "forbidden_hits"), ("超出范围", "out_of_scope_hits"),
+        ("未能复验", "unverified_files"), ("禁止改动", "forbidden_hits"), ("超出范围", "out_of_scope_hits"),
         ("冲突", "conflicting_files"), ("新增", "added"), ("修改", "modified"), ("删除", "deleted"),
         ("主目录同期变化", "main_drifted_files"), ("已计算三方合并", "auto_merged"),
     ):

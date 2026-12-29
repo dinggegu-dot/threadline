@@ -24,7 +24,7 @@ _RECEIPT_FIELDS = (
 )
 _ERROR_FIELDS = ("error", "message", "reason")
 _DETAIL_FIELDS = ("gate_report", "gate_evidence", "inbox_pulse")
-_PATH_FIELDS = ("conflicting_files", "forbidden_hits", "out_of_scope_hits", "added", "modified", "deleted",
+_PATH_FIELDS = ("conflicting_files", "forbidden_hits", "out_of_scope_hits", "unverified_files", "added", "modified", "deleted",
                 "main_drifted_files", "auto_merged", "changed_files", "applied_files", "deleted_files")
 _ROW_IDENTITY = ("id", "exchange_id", "session_id", "job_id", "result_exchange_id", "task_slug", "status", "active", "pin")
 

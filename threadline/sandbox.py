@@ -28,7 +28,7 @@ from .file_transaction import (RecoveryRequired, checked_path, commit_files, fil
 from .config import (FORBIDDEN_HOME_SUBPATHS, atomic_write_private_json, is_forbidden_path,
                      owner_home, redact_secrets, validate_workspace)
 from .merge_plan import MergePlan, build_plan, prepared_sources, verification_overlay
-from .git_commands import git as _git
+from .git_commands import changed_paths, git as _git
 from .git_truth import create_isolated_worktree, find_git_root, remove_isolated_worktree
 
 
@@ -419,18 +419,8 @@ def compute_sandbox_changeset(
 
     candidates: list[str] = []
     if kind == "git_worktree":
-        diff_names = _git(root, "diff", "--name-status", "-z", "--no-renames", base_sha)
-        if diff_names.returncode != 0:
-            raise RuntimeError("无法相对隔离基线提交计算变更集")
-        toks = diff_names.stdout.split(b"\0")
-        idx = 0
-        while idx + 1 < len(toks):
-            st_tok, p_tok = toks[idx], toks[idx + 1]
-            idx += 2
-            if st_tok and p_tok:
-                rel = p_tok.decode("utf-8", errors="strict")
-                if rel and not _is_internal_or_hydrated(rel, hydrated_rels):
-                    candidates.append(rel)
+        candidates.extend(rel for rel in changed_paths(root, base_sha)
+                          if not _is_internal_or_hydrated(rel, hydrated_rels))
         others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
         if others.returncode != 0:
             raise RuntimeError("无法核对未跟踪文件")
@@ -922,7 +912,7 @@ def pre_rebase_and_apply_sandbox(
     report = None
     with prepared_sources(plan) as sources:
         # 经预览确认的合入始终复验，覆盖只读依赖等未纳入普通文件快照的变化。
-        if (plan.drift or plan.preserved_modes or review_token is not None) and not force and plan.commands:
+        if plan.commands and (force or plan.drift or plan.preserved_modes or review_token is not None):
             with verification_overlay(plan, sources):
                 before = compute_sandbox_changeset(root, meta, max_diff_chars=0)["digest"]
                 report = run_isolated_verify_cmds(

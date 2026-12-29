@@ -25,7 +25,7 @@ import tempfile
 from typing import Any, Callable, Iterable
 
 from .file_transaction import RecoveryRequired, checked_path, commit_files, file_hash, storage_lock
-from .git_commands import git as _git
+from .git_commands import changed_paths, git as _git
 from .config import fast_git_root, is_forbidden_path, redact_secrets
 
 
@@ -665,20 +665,7 @@ def compute_worktree_changeset(
 ) -> dict[str, Any]:
     """计算隔离 worktree 相对 base_sha 的完整变更集、SHA-256 指纹与可读 diff 摘要。"""
     root = worktree.resolve(strict=True)
-    changed: list[str] = []
-
-    diff_names = _git(root, "diff", "--name-status", "-z", "--no-renames", base_sha)
-    if diff_names.returncode != 0:
-        raise RuntimeError("无法相对基线提交计算 worktree 变更集")
-    tokens = diff_names.stdout.split(b"\0")
-    i = 0
-    while i + 1 < len(tokens):
-        status_tok, path_tok = tokens[i], tokens[i + 1]
-        i += 2
-        if status_tok and path_tok:
-            rel = path_tok.decode("utf-8", errors="strict")
-            if rel:
-                changed.append(rel)
+    changed = changed_paths(root, base_sha)
 
     untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", check=True).stdout.split(b"\0")
     for raw in untracked:
