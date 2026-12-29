@@ -109,6 +109,7 @@ def _capture_flat_tree_hashes(
     ignore_rels: set[str] | None = None,
     home: Path | None = None,
     max_file_bytes: int = 32 * 1024 * 1024,
+    modes: dict[str, int] | None = None,
 ) -> dict[str, str]:
     """扫描普通目录内全部常规文件的相对路径 -> SHA-256（供非 Git 隔离区与主目录逐文件基线比对）。"""
     ignored = set(ignore_rels or ())
@@ -150,6 +151,8 @@ def _capture_flat_tree_hashes(
                 if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
                     continue
                 out[f_rel] = _sha256_file(fp)
+                if modes is not None:
+                    modes[f_rel] = st.st_mode & 0o777
             except FileNotFoundError:
                 continue
     return out
@@ -245,7 +248,8 @@ def create_isolated_sandbox(
 
     git_root = find_git_root(ws_resolved)
     base_sha = ""
-    initial_hashes = _capture_flat_tree_hashes(git_root or ws_resolved, home=home)
+    initial_modes: dict[str, int] = {}
+    initial_hashes = _capture_flat_tree_hashes(git_root or ws_resolved, home=home, modes=initial_modes)
     if git_root is not None:
         kind = "git_worktree"
         primary_root = git_root.resolve()
@@ -354,6 +358,7 @@ def create_isolated_sandbox(
         "tmp_dir": str(tmp_dir),
         "pycache_dir": str(pycache_dir),
         "main_baseline_hashes": main_baseline_hashes,
+        "main_baseline_modes": initial_modes,
         "created_at": time.time(),
     }
     atomic_write_private_json(sandbox_root / SANDBOX_META_FILENAME, meta)
@@ -489,9 +494,11 @@ def compute_sandbox_changeset(
             added.append(rel)
         pairs.append((rel, sha))
 
-    digest = _sha256_bytes(
-        json.dumps({"kind": kind, "base_sha": base_sha, "changes": pairs}, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-    )
+    fingerprint = {"kind": kind, "base_sha": base_sha, "changes": pairs}
+    # 旧工单按创建时的格式核对。新单同时保护待写入文件的权限。
+    if "main_baseline_modes" in loaded_meta:
+        fingerprint["modes"] = {rel: (root / rel).stat().st_mode & 0o777 for rel in files}
+    digest = _sha256_bytes(json.dumps(fingerprint, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
 
     # 生成可读 Unified Diff（同时包含新增未跟踪文本文件的差异内容）
     diff_chunks: list[str] = []
@@ -901,8 +908,9 @@ def pre_rebase_and_apply_sandbox(
         raise ValueError("沙箱内容与已验收的变更不符，请先返工验收")
     primary = Path(meta["primary_root"]).resolve(strict=True)
     hydrated = {link["rel_path"] for link in meta["hydrated_links"]}
-    current = _capture_flat_tree_hashes(primary, ignore_rels=hydrated, home=home)
-    plan = build_plan(root, meta, cs, current, exchange_id=exchange_id, home=home,
+    current_modes: dict[str, int] = {}
+    current = _capture_flat_tree_hashes(primary, ignore_rels=hydrated, home=home, modes=current_modes)
+    plan = build_plan(root, meta, cs, current, current_modes, exchange_id=exchange_id, home=home,
                       commands=[cmd.strip() for cmd in verify_cmds if cmd.strip()], force=force)
     if review_token is not None and review_token != plan.review_token:
         raise ValueError("预览已过期或与当前工单不符。请重新 preview 并确认最新改动。")
@@ -950,7 +958,9 @@ def _commit_plan(plan: MergePlan, sources: dict[str, Path | None], meta: dict, b
     with storage_lock(backups_dir):
         if load_sandbox_metadata(sb_root) != meta:
             raise ValueError("沙箱元数据已变化")
-        if _capture_flat_tree_hashes(primary_root, ignore_rels=hydrated_rels, home=home) != plan.current:
+        final_modes: dict[str, int] = {}
+        final = _capture_flat_tree_hashes(primary_root, ignore_rels=hydrated_rels, home=home, modes=final_modes)
+        if final != plan.current or final_modes != plan.current_modes:
             raise ValueError("验证期间主工作区再次变化，请重试")
         files = {}
         expected = {}

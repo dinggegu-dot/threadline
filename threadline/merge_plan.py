@@ -58,6 +58,7 @@ class MergePlan:
     primary: Path
     changes: dict[str, Any]
     current: dict[str, str]
+    current_modes: dict[str, int]
     drift: list[str]
     # 含仅用于复验的主目录变化。只有 targets 才能写回主目录。
     overlay: dict[str, bytes | None]
@@ -107,13 +108,16 @@ class MergePlan:
         return result
 
 
-def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str], *,
+def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
+               current_modes: dict[str, int], *,
                exchange_id: str, commands: list[str], home: Path, force: bool) -> MergePlan:
     """先检查路径和基线，再计算实际会写入的字节。不运行项目命令。"""
     primary = Path(meta["primary_root"]).resolve(strict=True)
     original = meta["main_baseline_hashes"]
     touched = set(cs["modified_or_added"]) | set(cs["deleted"])
-    drift = sorted(rel for rel in original.keys() | current.keys() if original.get(rel) != current.get(rel))
+    original_modes = meta.get("main_baseline_modes", current_modes)
+    drift = sorted(rel for rel in original.keys() | current.keys()
+                   if original.get(rel) != current.get(rel) or original_modes.get(rel) != current_modes.get(rel))
     if not force and len(drift) > 300:
         raise ValueError("主目录变化超过 300 个文件，请重新派单")
     overlay: dict[str, bytes | None] = {}
@@ -139,6 +143,8 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str], *,
                 if _digest(base) != original.get(rel):
                     raise ValueError(f"隔离基线未包含派单时的主目录原件，拒绝覆盖：{rel}")
             if now == incoming:
+                if now is not None and not force and original_modes.get(rel) != current_modes[rel]:
+                    overlay[rel] = _read_checked(src, incoming)
                 continue
         if not force and rel in drift:
             budget -= dst.stat().st_size if now is not None else 0
@@ -156,7 +162,7 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str], *,
             proposed = _read_checked(src, incoming)
             if base is None or main_bytes is None or proposed is None:
                 raise ValueError(f"无法确认三方合并基线：{rel}")
-            merged = _merge(base, proposed, main_bytes)
+            merged = proposed if main_bytes == base else _merge(base, proposed, main_bytes)
             if merged is None:
                 conflicts.append(rel)
                 continue
@@ -167,10 +173,10 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str], *,
         modes[rel] = ((dst if now else src).stat().st_mode & 0o777) if incoming else 0
 
     # 这是乐观并发检查，不是权限凭证。确认不跨轮次、主目录快照或验收命令复用。
-    binding = [exchange_id, str(primary), cs["digest"], current, commands, modes, conflicts,
+    binding = [exchange_id, str(primary), cs["digest"], current, current_modes, commands, modes, conflicts,
                {p: _digest(data) for p, data in overlay.items()}]
     token = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return MergePlan(root, primary, cs, current, drift, overlay, targets, modes, conflicts, commands, token)
+    return MergePlan(root, primary, cs, current, current_modes, drift, overlay, targets, modes, conflicts, commands, token)
 
 
 def _excerpt(plan: MergePlan, limit: int = 6000) -> tuple[str, bool]:
@@ -244,7 +250,7 @@ def verification_overlay(plan: MergePlan, sources: dict[str, Path | None]) -> It
             expected[rel] = file_hash(local)
             mode = 0
             if src is not None:
-                mode = (local if local.exists() else checked_path(plan.primary, rel)).stat().st_mode
+                mode = plan.current_modes[rel]
             files[rel] = (src, mode, _digest(plan.overlay[rel]))
         created = commit_files(plan.sandbox, files, originals, expected, saved.update)
         try:

@@ -201,3 +201,37 @@ class ReviewTests(unittest.TestCase):
         self.delegate(touch_files=["."], verbatim_locks=["one"], auto_fix_rounds=0)
         self.assertFalse(self.ticket["gate_report"]["passed"])
         self.assertEqual(self.ticket["gate_report"]["scope_and_locks"]["missing_verbatim_locks"], ["one"])
+
+    def test_permission_only_drift_expires_review_and_is_visible_to_verification(self):
+        script = self.ws / "test-script"
+        script.write_text("exit 0")
+        script.chmod(0o700)
+        with patch("threadline.supervision.run_isolated_verify_cmds", return_value={"passed": True}):
+            self.delegate(verify_cmds=["test -x test-script"])
+        token = self.preview()["review_token"]
+        script.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "过期"):
+            self.act("apply", review_token=token)
+        current = self.preview()
+        self.assertTrue(current["will_reverify"])
+        self.assertEqual(current["main_drifted_files"], ["test-script"])
+
+        def verify(root, *args, **kwargs):
+            self.assertEqual((root / script.name).stat().st_mode & 0o777, 0o600)
+            return {"passed": False}
+        with patch.object(sandbox, "run_isolated_verify_cmds", side_effect=verify):
+            self.assertFalse(self.act("apply", review_token=current["review_token"])["applied"])
+        self.assertEqual((self.sb / script.name).stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.path.read_text(), self.original)
+
+    def test_new_file_permissions_are_part_of_the_verified_digest(self):
+        def edit(root, _kw):
+            (root / "new").write_text("file")
+            (root / "new").chmod(0o600)
+            return {}
+        self.driver.step_handlers = [edit]
+        self.delegate()
+        (self.sb / "new").chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "验收"):
+            self.act("apply", force=True)
+        self.assertFalse((self.ws / "new").exists())
