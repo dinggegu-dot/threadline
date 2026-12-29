@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 import os
@@ -35,6 +37,18 @@ VALID_PIN_CATEGORIES = ("constraint", "decision", "milestone", "note")
 VALID_SCOPES = ("project", "global")
 _DELEGATION_COLUMNS = "id, workspace, project_key, worktree_path, status, task_slug, round_index, undo_bundle_path"
 _CLOSED_DELEGATION_STATUSES = {"applied", "discarded", "undone"}
+_JOB_START_GRACE_SECONDS = 30.0
+_ACTIVE_JOB_STATUSES = ("queued", "running")
+_WORKER_JOB: ContextVar = ContextVar("threadline_worker_job", default=None)
+
+
+def _json_field(raw: str | None, expected: type = dict):
+    """损坏的旧字段不影响定位原单。写操作须独立校验所需契约及验收记录。"""
+    try:
+        value = json.loads(raw) if raw else None
+    except (TypeError, ValueError, RecursionError):
+        value = None
+    return value if isinstance(value, expected) else expected()
 
 
 def _iso_now(ts: float) -> str:
@@ -231,6 +245,13 @@ class BridgeLedger:
                     ascii_fold_suffices(resp_str),
                 ),
             )
+            job = _WORKER_JOB.get()
+            if job and job[0] == self.db_path:
+                conn.execute(
+                    "UPDATE async_jobs SET result_exchange_id = ? WHERE id = ? AND project_key = ? "
+                    "AND kind = ? AND status IN ('queued','running') AND result_exchange_id = ''",
+                    (ex_id, job[1], proj_key, kind),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -322,18 +343,6 @@ class BridgeLedger:
         snap_raw = row["snapshot_json"] if "snapshot_json" in keys else "{}"
         spec_raw = row["spec_json"] if "spec_json" in keys else "{}"
         ver_raw = row["verify_json"] if "verify_json" in keys else "{}"
-        try:
-            snap_obj = json.loads(snap_raw or "{}")
-        except ValueError:
-            snap_obj = {}
-        try:
-            spec_obj = json.loads(spec_raw or "{}")
-        except ValueError:
-            spec_obj = {}
-        try:
-            ver_obj = json.loads(ver_raw or "{}")
-        except ValueError:
-            ver_obj = {}
         return {
             "id": row["id"],
             "created_at": row["created_at"],
@@ -349,18 +358,18 @@ class BridgeLedger:
             "task": row["task"],
             "dissatisfaction": row["dissatisfaction"],
             "summary": row["summary"],
-            "response": json.loads(row["response_json"] or "{}"),
-            "evidence": json.loads(row["evidence_json"] or "[]"),
+            "response": _json_field(row["response_json"]),
+            "evidence": _json_field(row["evidence_json"], list),
             "worktree_path": row["worktree_path"],
             "worktree_digest": row["worktree_digest"],
             "status": row["status"],
             "parent_exchange_id": row["parent_exchange_id"] if "parent_exchange_id" in keys else "",
             "round_index": int(row["round_index"]) if "round_index" in keys else 1,
             "resumed_from_session": row["resumed_from_session"] if "resumed_from_session" in keys else "",
-            "snapshot": snap_obj if isinstance(snap_obj, dict) else {},
+            "snapshot": _json_field(snap_raw),
             "task_slug": str(row["task_slug"]) if "task_slug" in keys else "",
-            "spec": spec_obj if isinstance(spec_obj, dict) else {},
-            "verify_report": ver_obj if isinstance(ver_obj, dict) else {},
+            "spec": _json_field(spec_raw),
+            "verify_report": _json_field(ver_raw),
             "undo_bundle_path": str(row["undo_bundle_path"]) if "undo_bundle_path" in keys else "",
             "auto_fix_used": int(row["auto_fix_used"]) if "auto_fix_used" in keys else 0,
         }
@@ -442,11 +451,7 @@ class BridgeLedger:
         ).fetchone()
         result = dict(row)
         for column, key in (("snapshot_json", "snapshot"), ("spec_json", "spec"), ("verify_json", "verify_report")):
-            try:
-                value = json.loads(result.pop(column) or "{}")
-            except ValueError:
-                value = {}
-            result[key] = value if isinstance(value, dict) else {}
+            result[key] = _json_field(result.pop(column))
         return result
 
     def active_delegation_summary(
@@ -642,8 +647,8 @@ class BridgeLedger:
         response_match = "tl_response(response_json)"
         params: list[Any] = []
         if pattern is not None:
-            response_match = ("CASE WHEN response_ascii_fold THEN response_json LIKE ? ESCAPE '!' "
-                              "ELSE tl_response(response_json) END")
+            response_match = ("CASE WHEN response_ascii_fold AND NOT (response_json LIKE ? ESCAPE '!') "
+                              "THEN 0 ELSE tl_response(response_json) END")
             params.append(pattern)
         # CASE 在首个命中处停止。仅在前几项不匹配时才读取大段回复。
         sql = (
@@ -655,7 +660,7 @@ class BridgeLedger:
             "WHEN tl_contains(dissatisfaction) THEN 'dissatisfaction' "
             f"WHEN {response_match} THEN 'response' END AS matched_field "
             f"FROM exchanges WHERE project_key IN ({placeholders}) "
-            "AND matched_field IS NOT NULL AND tl_authorized(workspace) "
+            "AND tl_authorized(workspace) AND matched_field IS NOT NULL "
             "ORDER BY created_at DESC, rowid ASC LIMIT ?"
         )
         hits: list[dict[str, Any]] = []
@@ -1256,6 +1261,15 @@ class BridgeLedger:
     # ------------------------------------------------------------------
     # 5. 非阻塞后台异步任务表（async_jobs）
     # ------------------------------------------------------------------
+    @contextmanager
+    def track_job_exchange(self, job_id: str):
+        """后台执行期间，把主交付的 ID 与交流记录一并提交。"""
+        token = _WORKER_JOB.set((self.db_path, job_id))
+        try:
+            yield
+        finally:
+            _WORKER_JOB.reset(token)
+
     def create_job(
         self,
         *,
@@ -1324,7 +1338,7 @@ class BridgeLedger:
         worker_pid: int | None = None,
         stage: str | None = None,
         run_log_path: str | None = None,
-    ) -> None:
+    ) -> bool:
         ts = time.time()
         sets = ["updated_at = ?"]
         vals: list[Any] = [ts]
@@ -1356,9 +1370,32 @@ class BridgeLedger:
         conn = self._connect()
         try:
             # 慢到达的父进程 spawn 通知不能覆盖 worker 已写入的进度或终态。
-            guard = "status = 'queued'" if stage == "spawned" else "status IN ('queued','running')"
-            conn.execute(f"UPDATE async_jobs SET {', '.join(sets)} WHERE id = ? AND {guard}", vals)
+            guard = "status IN ('queued','running')"
+            if stage == "spawned":
+                # 已对用户报告启动超时的旧任务不得因迟到的确认再次运行。
+                guard = "status = 'queued' AND updated_at > ?"
+                vals.append(ts - _JOB_START_GRACE_SECONDS)
+            cur = conn.execute(f"UPDATE async_jobs SET {', '.join(sets)} WHERE id = ? AND {guard}", vals)
             conn.commit()
+            return bool(cur.rowcount)
+        finally:
+            conn.close()
+
+    def claim_job(self, job_id: str, *, worker_pid: int, run_log_path: str) -> bool:
+        """独立执行器只领取尚未被启动的任务。"""
+        if worker_pid <= 0:
+            return False
+        conn = self._connect()
+        try:
+            now = time.time()
+            cur = conn.execute(
+                "UPDATE async_jobs SET status='running', stage='starting', updated_at=?, worker_pid=?, run_log_path=? "
+                "WHERE id=? AND status IN ('queued','running') AND stage IN ('spawning','spawned','queued','') "
+                "AND (worker_pid=? OR (worker_pid=0 AND updated_at > ?))",
+                (now, worker_pid, run_log_path, job_id, worker_pid, now - _JOB_START_GRACE_SECONDS),
+            )
+            conn.commit()
+            return bool(cur.rowcount)
         finally:
             conn.close()
 
@@ -1390,28 +1427,48 @@ class BridgeLedger:
         except (OSError, subprocess.SubprocessError):
             return True
 
-    def _reconcile_job_row_if_dead(self, job_dict: dict[str, Any]) -> dict[str, Any]:
-        if job_dict["status"] not in ("queued", "running"):
-            return job_dict
-        pid = int(job_dict["worker_pid"])
-        job_id = job_dict["job_id"]
-        if self._worker_alive(pid, job_id, job_dict["stage"]):
-            return job_dict
-        err = {"code": "worker_terminated", "message": f"后台独立工作进程（pid={pid}）已退出，任务未完成"}
+    def _job_alive(self, job: dict[str, Any] | sqlite3.Row) -> bool:
+        pid = int(job["worker_pid"] or 0)
+        if pid <= 0:
+            return time.time() - job["updated_at"] < _JOB_START_GRACE_SECONDS
+        job_id = job["id"] if isinstance(job, sqlite3.Row) else job["job_id"]
+        return self._worker_alive(pid, job_id, job["stage"])
+
+    def _reconcile_job_row_if_dead(self, job: dict[str, Any]) -> dict[str, Any]:
+        """查询只投影终态。回收时再持久化，避免读另一项目时改写其记录。"""
+        if job["status"] not in _ACTIVE_JOB_STATUSES or self._job_alive(job):
+            return job
         conn = self._connect()
         try:
-            # 快照读取到进程消失之间，worker 可能已经正常提交成功。
-            cur = conn.execute(
-                "UPDATE async_jobs SET status='failed', stage='terminated', updated_at=?, error_json=? "
-                "WHERE id=? AND worker_pid=? AND status IN ('queued','running')",
-                (time.time(), json.dumps(err, ensure_ascii=False), job_id, pid),
-            )
-            conn.commit()
-            if not cur.rowcount:
-                return self.get_job(job_id) or job_dict
+            row = conn.execute("SELECT * FROM async_jobs WHERE id=?", (job["job_id"],)).fetchone()
+            if row is None:
+                return job
+            fresh = self._job_row_to_dict(row)
+            if (fresh["status"] not in _ACTIVE_JOB_STATUSES
+                    or fresh["worker_pid"] != job["worker_pid"]
+                    or fresh["updated_at"] != job["updated_at"] and self._job_alive(fresh)):
+                return fresh
+            exchange = conn.execute(
+                "SELECT id, status, task_slug FROM exchanges WHERE id=? AND kind=? AND project_key=?",
+                (fresh["result_exchange_id"], row["kind"], row["project_key"]),
+            ).fetchone()
         finally:
             conn.close()
-        return dict(job_dict, status="failed", error=err, stage="terminated")
+        if exchange:
+            failed = exchange["status"] in {"needs_revision", "failed", "error"}
+            result = {"exchange_id": exchange["id"], "status": exchange["status"],
+                      "task_slug": exchange["task_slug"], "recovered": True}
+            error = ({"code": exchange["status"], "message": "请按交流 ID 查看已保存的验收结论。"}
+                     if failed else {})
+            return dict(fresh, status="failed" if failed else "completed", stage="result_recovered",
+                        result=result, error=error)
+        pid = fresh["worker_pid"]
+        error = (
+            {"code": "spawn_timeout", "message": "后台任务登记后未在启动宽限期内确认工作进程，请重新派发。"}
+            if pid <= 0 else
+            {"code": "worker_terminated", "message": f"后台独立工作进程（pid={pid}）已退出，任务未完成"}
+        )
+        return dict(fresh, status="failed", error=error, stage="terminated")
 
     def _job_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
         keys = set(r.keys())
@@ -1427,23 +1484,33 @@ class BridgeLedger:
             "status": r["status"],
             "task": r["task"],
             "result_exchange_id": r["result_exchange_id"],
-            "result": json.loads(r["result_json"] or "{}"),
-            "error": json.loads(r["error_json"] or "{}"),
+            "result": _json_field(r["result_json"]),
+            "error": _json_field(r["error_json"]),
             "duration_ms": int(r["duration_ms"] or 0),
             "worker_pid": int(r["worker_pid"] or 0) if "worker_pid" in keys else 0,
             "stage": str(r["stage"] or "") if "stage" in keys else "",
             "task_slug": str(r["task_slug"] or "") if "task_slug" in keys else "",
             "run_log_path": str(r["run_log_path"] or "") if "run_log_path" in keys else "",
         }
-        return self._reconcile_job_row_if_dead(raw)
+        return raw
 
-    def get_job(self, job_id: str) -> dict[str, Any] | None:
+    def get_job(
+        self, job_id: str, *, workspace: Path | None = None,
+        linked_workspaces: Iterable[Path] = (),
+    ) -> dict[str, Any] | None:
         conn = self._connect()
         try:
             r = conn.execute("SELECT * FROM async_jobs WHERE id = ?", (job_id,)).fetchone()
-            return self._job_row_to_dict(r) if r else None
+            if r is None:
+                return None
+            if workspace is not None and not self.workspace_in_group(
+                r["workspace"], workspace, linked_workspaces=linked_workspaces,
+            ):
+                raise ValueError(f"拒绝跨项目访问后台任务：{job_id} 不属于当前工作区或关联项目组")
+            raw = self._job_row_to_dict(r)
         finally:
             conn.close()
+        return self._reconcile_job_row_if_dead(raw)
 
     def list_jobs(
         self,
@@ -1459,14 +1526,12 @@ class BridgeLedger:
         conn = self._connect()
         out: list[dict[str, Any]] = []
         try:
+            conn.create_function("tl_authorized", 1, is_auth)
             for r in conn.execute(
-                f"SELECT * FROM async_jobs WHERE project_key IN ({ph}) ORDER BY created_at DESC LIMIT ?",
-                (*pkeys, max(limit * 3, 20)),
+                f"SELECT * FROM async_jobs WHERE project_key IN ({ph}) AND tl_authorized(workspace) "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?", (*pkeys, max(0, limit)),
             ):
-                if is_auth(r["workspace"]):
-                    out.append(self._job_row_to_dict(r))
-                    if len(out) >= limit:
-                        break
+                out.append(self._reconcile_job_row_if_dead(self._job_row_to_dict(r)))
         finally:
             conn.close()
         return out
@@ -1487,12 +1552,12 @@ class BridgeLedger:
         cnt = 0
         try:
             for r in conn.execute(
-                f"SELECT id, workspace, status, worker_pid, stage FROM async_jobs WHERE project_key IN ({ph}) AND status IN ({sph})",
+                f"SELECT id, workspace, status, worker_pid, stage, updated_at FROM async_jobs "
+                f"WHERE project_key IN ({ph}) AND status IN ({sph})",
                 (*pkeys, *statuses),
             ):
                 if is_auth(r["workspace"]):
-                    pid = int(r["worker_pid"] or 0) if "worker_pid" in r.keys() else 0
-                    if r["status"] in ("queued", "running") and not self._worker_alive(pid, r["id"], r["stage"]):
+                    if r["status"] in _ACTIVE_JOB_STATUSES and not self._job_alive(r):
                         continue
                     cnt += 1
         finally:
@@ -1506,6 +1571,23 @@ class BridgeLedger:
         try:
             # GC 不能占用前台的 5 秒写锁预算。读者持有快照时留待下次截断。
             conn.execute("PRAGMA busy_timeout=0")
+            candidates = conn.execute(
+                "SELECT * FROM async_jobs WHERE status IN ('queued','running') AND updated_at <= ? "
+                "ORDER BY updated_at LIMIT 25",
+                (time.time() - _JOB_START_GRACE_SECONDS,),
+            ).fetchall()
+            for row in candidates:
+                recovered = self._reconcile_job_row_if_dead(self._job_row_to_dict(row))
+                if recovered["status"] in _ACTIVE_JOB_STATUSES:
+                    continue
+                conn.execute(
+                    "UPDATE async_jobs SET status=?, stage=?, updated_at=?, result_json=?, error_json=? "
+                    "WHERE id=? AND updated_at=? AND worker_pid=? AND result_exchange_id=? "
+                    "AND status IN ('queued','running')",
+                    (recovered["status"], recovered["stage"], time.time(),
+                     json.dumps(recovered["result"], ensure_ascii=False), json.dumps(recovered["error"], ensure_ascii=False),
+                     row["id"], row["updated_at"], row["worker_pid"], row["result_exchange_id"]),
+                )
             cur = conn.execute(
                 "DELETE FROM async_jobs WHERE id IN (SELECT id FROM async_jobs "
                 "WHERE status IN ('completed', 'failed') ORDER BY updated_at DESC LIMIT -1 OFFSET ?)",

@@ -178,8 +178,11 @@ def finish_job(ledger: BridgeLedger, job: dict, result: dict, duration_ms: int, 
     stage = detail if detail in ("partial", "needs_revision") else status
     label = {"partial": "部分完成", "needs_revision": "待返工", "failed": "失败", "completed": "已完成"}[stage]
     error = {"code": stage, "message": "请查看结果中的验收报告或对端失败原因。"} if failed else None
-    ledger.update_job(job_id, status=status, result_exchange_id=ex_id, result=result, error=error,
-                      duration_ms=duration_ms, stage=stage)
+    committed = ledger.update_job(job_id, status=status, result_exchange_id=ex_id or None, result=result,
+                                  error=error, duration_ms=duration_ms, stage=stage)
+    if not committed:
+        stored = ledger.get_job(job_id)
+        return int(stored is None or stored["status"] != "completed")
     if log_path:
         append_run_event(log_path, stage, f"{label} {ex_id} ({duration_ms}ms)")
     slug = f" [{result['task_slug']}]" if result.get("task_slug") else ""
@@ -214,19 +217,13 @@ def run_worker_from_spec(spec_path: Path) -> int:
     log_path = paths.runs_dir / f"{job_id}.jsonl"
 
     svc = BridgeService(host_runtime=host_runtime, paths=paths)
+    if not svc.ledger.claim_job(job_id, worker_pid=os.getpid(), run_log_path=str(log_path)):
+        return 1
     job = svc.ledger.get_job(job_id)
     if job is None:
         return 1
     kind = str(job["kind"])
     started = time.monotonic()
-
-    svc.ledger.update_job(
-        job_id,
-        status="running",
-        worker_pid=os.getpid(),
-        stage="starting",
-        run_log_path=str(log_path),
-    )
 
     def _progress(stage_name: str, detail: str = "") -> None:
         append_run_event(log_path, stage_name, detail)
@@ -237,7 +234,8 @@ def run_worker_from_spec(spec_path: Path) -> int:
         if method_name in ("peer_delegate", "peer_iterate", "peer_elevate"):
             method_kwargs["_progress_cb"] = _progress
         _progress("running", f"正在执行 {method_name}")
-        return fn(**method_kwargs)
+        with svc.ledger.track_job_exchange(job_id):
+            return fn(**method_kwargs)
 
     try:
         if kind in _WRITE_JOB_KINDS:

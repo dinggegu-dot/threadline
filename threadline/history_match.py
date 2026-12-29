@@ -36,15 +36,14 @@ class LiteralQuery:
         return self._encoded != self.text and self._encoded in raw.casefold()
 
     def matches_response(self, raw: str) -> bool:
-        if self._encoded == self.text:
-            return self.matches(raw)
         if not self.json_candidate(raw):
             return False
         # 区分正文中的引号、路径、换行和 JSON 自身的分隔符、转义符。
         try:
             pending = [json.loads(raw)]
         except (TypeError, ValueError, RecursionError):
-            return False
+            # 损坏的旧记录仍可通过可见的普通原文定位。
+            return self._encoded == self.text and self.matches(raw)
         while pending:
             value = pending.pop()
             if isinstance(value, dict):

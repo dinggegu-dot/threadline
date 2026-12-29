@@ -485,7 +485,8 @@ class BridgeService:
 
         def _worker() -> None:
             try:
-                res = fn()
+                with self.ledger.track_job_exchange(job_id):
+                    res = fn()
                 dur = int((time.monotonic() - started) * 1000)
                 finish_job(self.ledger, job, res, dur)
             except DriverInvocationError as exc:
@@ -2145,14 +2146,12 @@ class BridgeService:
             if not job_id.strip():
                 raise ValueError("action='get' 时必须提供 job_id")
             deadline = time.monotonic() + max(0, min(30, int(wait_sec)))
-            job = self.ledger.get_job(job_id.strip())
+            job = self.ledger.get_job(job_id.strip(), workspace=ws, linked_workspaces=linked)
             if job is None:
                 raise ValueError(f"未找到后台任务：{job_id}")
-            if not self.ledger.workspace_in_group(job["workspace"], ws, linked_workspaces=linked):
-                raise ValueError(f"拒绝跨项目访问后台任务：{job_id} 不属于当前工作区或关联项目组")
             while job["status"] in ("queued", "running") and time.monotonic() < deadline:
                 time.sleep(0.15)
-                refreshed = self.ledger.get_job(job_id.strip())
+                refreshed = self.ledger.get_job(job_id.strip(), workspace=ws, linked_workspaces=linked)
                 if refreshed is None:
                     break
                 job = refreshed
