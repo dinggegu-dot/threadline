@@ -27,7 +27,7 @@ _ROW_IDENTITY = ("id", "exchange_id", "session_id", "job_id", "result_exchange_i
 _JOB_ROW = ("job_id", "result_exchange_id", "task_slug", "status", "stage", "kind")
 _TASK_ROW = ("exchange_id", "task_slug", "status", "gate_passed", "can_undo", "next_action", "round_index")
 _PIN_ROW = ("id", "active", "scope", "category", "slug", "supersedes_id")
-_EXCHANGE_ROW = ("id", "exchange_id", "parent_exchange_id", "round_index", "kind", "status", "route")
+_EXCHANGE_ROW = ("id", "exchange_id", "parent_exchange_id", "round_index", "kind", "status", "route", "matched_field")
 _SESSION_ROW = ("session_id", "runtime", "updated_iso")
 _ROW_FIELDS = {
     "tasks": _TASK_ROW,

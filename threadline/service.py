@@ -47,7 +47,7 @@ from .git_truth import (
 from .ledger import VALID_PIN_CATEGORIES, VALID_SCOPES, BridgeLedger
 from .panel import synthesize_panel
 from .pending import reserve_work
-from .readers import latest_session_header, latest_session_snapshot, search_sessions
+from .readers import SESSION_SEARCH_WINDOW, latest_session_header, latest_session_snapshot, search_sessions
 from .response_schemas import (
     AUDIT_SCHEMA, DELEGATE_CODE_SCHEMA, ELEVATE_UI_SCHEMA, OPTIMIZE_SCHEMA, REPLY_SCHEMA, TRY_FIX_SCHEMA,
 )
@@ -2058,7 +2058,7 @@ class BridgeService:
         }
 
     # ------------------------------------------------------------------
-    # 12. peer_search_history：并发极速跨全网检索
+    # 12. peer_search_history：本地会话、项目约定与工单检索
     # ------------------------------------------------------------------
     def peer_search_history(
         self,
@@ -2073,17 +2073,22 @@ class BridgeService:
         session_hits = search_sessions(
             self.paths, ws, query, linked_workspaces=linked, runtime=runtime, limit=limit
         )
-        ledger_hits = self.ledger.search(ws, query, linked_workspaces=linked, limit=min(5, limit))
-        q_low = query.strip().casefold()
-        pin_hits = [
-            p for p in self.ledger.list_pins(ws, linked_workspaces=linked, scope="all", limit=30)
-            if q_low and (q_low in p["title"].casefold() or q_low in p["content"].casefold())
-        ][:5]
+        group_limit = min(5, limit)
+        ledger_hits = self.ledger.search(
+            ws, query, linked_workspaces=linked, limit=group_limit, summary_only=True,
+        )
+        pin_hits = self.ledger.list_pins(
+            ws, linked_workspaces=linked, scope="all", query=query, limit=group_limit,
+        )
 
         payload = {
             "workspace": str(ws),
             "linked_workspaces": [str(p) for p in linked],
-            "query": query,
+            "query": redact_secrets(query)[0],
+            "search_scope": {
+                "recent_sessions_per_runtime": SESSION_SEARCH_WINDOW,
+                "session_limit": limit, "pin_limit": group_limit, "exchange_limit": group_limit,
+            },
             "pin_hits": [self._fence_pin_record(p) for p in pin_hits],
             "session_hits": [
                 {
@@ -2105,8 +2110,10 @@ class BridgeService:
                     "created_iso": ex["created_iso"],
                     "kind": ex["kind"],
                     "route": f"{ex['source_runtime']} -> {ex['target_runtime']}",
+                    "status": ex["status"],
+                    "matched_field": ex["matched_field"],
                     "summary_evidence": fence_untrusted_history(ex["summary"]),
-                    "task_evidence": fence_untrusted_history(ex["task"][:200]),
+                    "task_evidence": fence_untrusted_history(redact_secrets(ex["task"])[0][:200]),
                 }
                 for ex in ledger_hits
             ],

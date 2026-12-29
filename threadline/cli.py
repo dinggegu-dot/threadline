@@ -147,11 +147,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_link.add_argument("--alias")
     p_link.add_argument("--note")
 
-    p_search = sub.add_parser("search", help="跨全部已接入 AI 软件、置顶共识与账本检索历史决定")
-    p_search.add_argument("query", help="检索关键词")
+    p_search = sub.add_parser("search", help="查询工单、有效置顶和各端近期会话")
+    p_search.add_argument("query", help="字面子串，百分号和下划线按原样匹配")
     p_search.add_argument("--workspace")
-    p_search.add_argument("--scope", dest="runtime", help="all 或指定软件名")
-    p_search.add_argument("--limit", type=int)
+    p_search.add_argument("--scope", dest="runtime", help="只筛选会话来源。可用 all 或指定软件名")
+    p_search.add_argument("--limit", type=int, help="每类结果上限，范围 1 到 20。工单与置顶各最多 5 项")
 
     p_jobs = sub.add_parser("jobs", help="查询异步后台跨端任务列表或单任务结果")
     p_jobs.add_argument("--workspace")

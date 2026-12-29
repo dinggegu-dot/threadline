@@ -230,7 +230,7 @@ def build_tools(registered_runtimes: tuple[str, ...] = ("codex", "antigravity", 
         ),
         _tool_spec(
             "peer_search_history",
-            "并发检索同项目组全部引擎会话、置顶共识与账本历史。",
+            "按字面检索项目组账本、有效置顶和各端近期会话。% 与 _ 是普通字符，runtime 仅筛选会话。",
             {
                 "workspace": ws_prop,
                 "query": str_opt,

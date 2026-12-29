@@ -344,12 +344,15 @@ def redact_secrets(text: str) -> tuple[str, int]:
 
 
 _FENCE_TAG_RE = re.compile(r"(?i)</?\s*peer_context_evidence\s*>")
+_ORPHAN_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
 def fence_untrusted_history(text: str) -> str:
     """将历史会话/账本内容脱敏、转义闭合标签并包裹在 <peer_context_evidence> 只读数据围栏内。"""
     safe, _ = redact_secrets(str(text or ""))
-    neutralized = _FENCE_TAG_RE.sub("[ESCAPED_EVIDENCE_TAG]", safe)
+    # 旧消息可能含无法编码的 JSON 孤立代理项。只替换展示用的副本，保留原始记录。
+    clean = _ORPHAN_SURROGATE_RE.sub("\ufffd", safe)
+    neutralized = _FENCE_TAG_RE.sub("[ESCAPED_EVIDENCE_TAG]", clean)
     return f"<peer_context_evidence>\n{neutralized}\n</peer_context_evidence>"
 
 
