@@ -1,0 +1,29 @@
+# 安装 Threadline 5.2
+
+Threadline 的安装脚本需要 macOS 和 Python 3.9 或更新版本。先把源码放到准备用来长期运行的位置。试用可以在源码目录执行 `python3 -B -m threadline demo`，它使用本地替身。
+
+在源码目录预览并安装 Codex：
+
+```bash
+python3 -B scripts/install_local_mcp.py --dry-run --host codex
+python3 -B scripts/install_local_mcp.py --host codex
+```
+
+可重复传入 `--host`，例如 `--host codex --host antigravity`。省略该选项会检测全部四种宿主。计划逐文件显示新增、更新或无需修改，并列出未检测到的所选宿主。检查计划后运行安装，再重启对应宿主并调用 `bridge_status` 确认连接。源码移动后需要重新运行安装脚本，因为配置使用源码目录的绝对路径。
+
+| `--host` | 检测条件 | 配置文件 |
+|---|---|---|
+| `codex` | 已有 `~/.codex/` | `~/.codex/config.toml`、`~/.codex/AGENTS.md` |
+| `antigravity` | 已有 `~/.gemini/` | `~/.gemini/config/mcp_config.json`、`~/.gemini/config/rules/threadline-interop.md` |
+| `claude_code` | 已有 `~/.claude.json` 或 `~/.claude/` | `~/.claude.json`，已有 `~/.claude/` 时也更新 `~/.claude/CLAUDE.md` |
+| `deepseek` | 已有桌面补丁文件 | `~/.dsh/profiles/desktop/cordis.patch.yml` |
+
+## 预检、备份和恢复
+
+预览和安装使用同一套配置解析和计划。预览只读取所选宿主，并省略配置内容。安装先解析所有选中的配置，再逐文件原子替换。若检查因无效配置、链接或不受支持的结构中止，请按报错路径核对文件，再重新执行预览。安装器处理独立的 Codex 服务表及其 `env` 表。若以行内表、点分键或其他受管子表声明服务，请先在 Codex 配置里核对并迁移该项。DeepSeek 桌面补丁支持常用的块列表和映射。多行值、YAML 锚点等复杂结构会中止安装。
+
+更新已有文件时，在同目录保留一份权限为 `0600` 的 `原文件名.backup-threadline-时间戳`。新增文件使用 `0600`。内容相同的文件无需写入，也不会产生新备份。更新的配置可能含旧版服务名 `autoloop-bridge` 或 `autoloop_bridge`，安装会用 Threadline 的服务登记替代。Codex 和 Claude Code 的手写 Markdown 保留在管理标记外。Antigravity 的规则继续使用 `trigger: always_on`，有手改的旧规则需先核对内容。另有旧版 `autoloop-dual-bridge.md` 时，可在宿主中检查它是否仍需启用。
+
+安装中途失败时，程序尝试恢复已经替换的文件，并核对文件是否被其他进程修改。发生并发写入时，程序保留相关原件备份并报告需检查的路径。对报告需检查的文件，先关闭宿主或暂停编辑，和备份逐一比较，再决定如何恢复。请在宿主停止写配置时执行安装，外部程序仍可能在最后一次核对与替换之间写入。文件替换按文件生效，进程被强制终止或掉电后需要根据配置与备份核对本次改动。
+
+完成连接后，在合入对端工单前先用 `peer_apply(action="preview")` 查看变更。用户确认后用 `peer_apply(action="apply")` 传入原工单 ID 和预览返回的 `review_token`。
