@@ -2,23 +2,79 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 from datetime import datetime
+import errno
 import fcntl
 import os
 from pathlib import Path
 import re
 import stat
+import sys
 from typing import NamedTuple
 import uuid
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
+# Darwin SDK 的 acl.h / xattr.h。Python 3.9 在 macOS 上没有 os.listxattr。
+_MAC_ACL_TYPE_EXTENDED = 0x100
+_MAC_XATTR_SHOWCOMPRESSION = 0x20
+if sys.platform == "darwin":
+    _libc = ctypes.CDLL(None, use_errno=True)
+    _libc.acl_get_fd_np.argtypes = (ctypes.c_int, ctypes.c_int)
+    _libc.acl_get_fd_np.restype = ctypes.c_void_p
+    _libc.acl_free.argtypes = (ctypes.c_void_p,)
+    _libc.acl_free.restype = ctypes.c_int
+    _libc.flistxattr.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    _libc.flistxattr.restype = ctypes.c_ssize_t
+
+
+def _mac_metadata(fd: int) -> tuple[bool, set[bytes]]:
+    acl = _libc.acl_get_fd_np(fd, _MAC_ACL_TYPE_EXTENDED)
+    if acl:
+        _libc.acl_free(acl)
+    elif ctypes.get_errno() not in (errno.ENOENT, errno.ENOTSUP):
+        raise OSError(ctypes.get_errno(), "无法检查文件 ACL")
+
+    size = _libc.flistxattr(fd, None, 0, _MAC_XATTR_SHOWCOMPRESSION)
+    if size < 0:
+        raise OSError(ctypes.get_errno(), "无法检查文件扩展属性")
+    if not size:
+        return bool(acl), set()
+    names = ctypes.create_string_buffer(size)
+    size = _libc.flistxattr(fd, names, size, _MAC_XATTR_SHOWCOMPRESSION)
+    if size < 0:
+        raise OSError(ctypes.get_errno(), "无法读取文件扩展属性列表")
+    return bool(acl), set(names.raw[:size].split(b"\0")) - {b"", b"com.apple.provenance"}
+
+
+def _metadata_restrictions(fd: int, parent: int, info: os.stat_result) -> tuple[str, ...]:
+    directory = os.fstat(parent)
+    if sys.platform == "darwin":
+        acl, attributes = _mac_metadata(fd)
+        group = directory.st_gid
+    else:
+        attributes = set(os.listxattr(fd))
+        acl = any(name.startswith("system.posix_acl_") for name in attributes)
+        group = directory.st_gid if directory.st_mode & stat.S_ISGID else os.getegid()
+    reasons = []
+    if acl:
+        reasons.append("访问控制列表 ACL")
+    if attributes:
+        reasons.append("扩展属性 xattr")
+    if info.st_gid != group:
+        reasons.append("非默认文件所属组")
+    if getattr(info, "st_flags", 0):
+        reasons.append("文件标志")
+    return tuple(reasons)
+
 
 class Snapshot(NamedTuple):
     data: bytes
     mode: int
     identity: tuple[int, ...]
+    restrictions: tuple[str, ...]
 
 
 class Edit(NamedTuple):
@@ -37,7 +93,7 @@ class Edit(NamedTuple):
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid,
-            info.st_gid, info.st_mtime_ns, info.st_ctime_ns)
+            info.st_gid, info.st_mtime_ns, info.st_ctime_ns, getattr(info, "st_flags", 0))
 
 
 @contextmanager
@@ -125,10 +181,11 @@ def _snapshot(parent: int, name: str) -> Snapshot | None:
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) > 0o777:
             raise ValueError(f"文件所有者或权限不受支持：{name}")
         data = stream.read()
+        restrictions = _metadata_restrictions(stream.fileno(), parent, info)
         after = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if _identity(info) != _identity(after):
             raise ValueError(f"读取期间发现并发改动：{name}")
-        return Snapshot(data, stat.S_IMODE(info.st_mode), _identity(info))
+        return Snapshot(data, stat.S_IMODE(info.st_mode), _identity(info), restrictions)
 
 
 def snapshot(root: int, parts: tuple[str, ...]) -> Snapshot | None:
@@ -167,12 +224,16 @@ def _write(root: int, parts: tuple[str, ...], data: bytes | None,
                 stream.write(data)
                 stream.flush()
                 os.fchmod(stream.fileno(), mode)
+                staged = os.fstat(stream.fileno())
+                inherited = _metadata_restrictions(stream.fileno(), parent, staged)
+                if inherited:
+                    details = "、".join(inherited)
+                    raise ValueError(f"目标目录的新文件带有无法安全处理的元数据（{details}）：{'/'.join(parts)}")
                 os.fsync(stream.fileno())
                 _recheck_parent(root, parts, parent)
                 _match(parent, name, expected)
                 if expected is None:
                     # link 原子发布新文件，并在并发创建同名文件时失败。
-                    staged = os.fstat(stream.fileno())
                     os.link(tmp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
                     try:
                         os.unlink(tmp, dir_fd=parent)
@@ -189,7 +250,7 @@ def _write(root: int, parts: tuple[str, ...], data: bytes | None,
                 else:
                     os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
                 temp_exists = False
-                return Snapshot(data, mode, _identity(os.fstat(stream.fileno())))
+                return Snapshot(data, mode, _identity(os.fstat(stream.fileno())), ())
         finally:
             if temp_exists:
                 try:

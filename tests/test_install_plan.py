@@ -1,3 +1,4 @@
+import ctypes
 from pathlib import Path
 import os
 import stat
@@ -154,6 +155,92 @@ class InstallPlanTest(unittest.TestCase):
             cfg.write_text(body)
             with self.assertRaises(ValueError):
                 install_local_mcp.install_all(home=self.home, hosts=["deepseek"])
+
+    def test_dsh_rejects_unmanaged_ids_in_all_supported_mapping_forms(self):
+        cases = (
+            '- insert: [{"id":"mcp-threadline","name":"manual-custom"}]\n',
+            '- insert: {"id":"mcp-threadline"}\n',
+            '- insert: [{"config":{"nested":[{"id":"mcp-threadline"}]}}]\n',
+            '- insert:\n    - metadata: {"id":"mcp-threadline"}\n',
+            '- insert:\n    - id: "mcp-threadline"\n',
+            '- insert:\n    - id: mcp-threadline # hand-edited\n',
+        )
+        for source in cases:
+            with self.subTest(source=source):
+                self.write(".dsh/profiles/desktop/cordis.patch.yml", source)
+                before = self.tree()
+                for dry_run in (True, False):
+                    with self.assertRaisesRegex(ValueError, "未受管的 mcp-threadline"):
+                        install_local_mcp.install_all(home=self.home, dry_run=dry_run, hosts=["deepseek"])
+                    self.assertEqual(before, self.tree())
+
+        source = '- insert: [{"id":"local-other","name":"mcp-threadline"}]\n'
+        target = self.write(".dsh/profiles/desktop/cordis.patch.yml", source)
+        install_local_mcp.install_all(home=self.home, hosts=["deepseek"])
+        self.assertTrue(target.read_text().startswith(source))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACL / xattr")
+    def test_macos_acl_and_xattr_rejected_in_preview_and_apply_before_writes(self):
+        self.write(".gemini/config/mcp_config.json", "{}")
+        self.write(".codex/config.toml", "setting = true\n")
+        for tag, command, check in (
+            ("ACL", ["/bin/chmod", "+a", "everyone deny write"], ["/bin/ls", "-lde"]),
+            ("xattr", ["/usr/bin/xattr", "-w", "user.threadline-fixture", "keep"],
+             ["/usr/bin/xattr", "-p", "user.threadline-fixture"]),
+        ):
+            with self.subTest(tag=tag):
+                target = self.home / ".codex/AGENTS.md"
+                target.unlink(missing_ok=True)
+                self.write(".codex/AGENTS.md", "# Manual notes\n")
+                subprocess.run(command + [str(target)], check=True)
+                metadata = subprocess.check_output(check + [str(target)])
+                original = self.tree()
+                with patch.object(install_files.os, "replace", side_effect=OSError("injected late failure")) as write:
+                    for dry_run in (True, False):
+                        with self.assertRaisesRegex(ValueError, f"无法安全保留文件元数据.*{tag}"):
+                            install_local_mcp.install_all(home=self.home, dry_run=dry_run)
+                        self.assertEqual(self.tree(), original)
+                        self.assertEqual(subprocess.check_output(check + [str(target)]), metadata)
+                    write.assert_not_called()
+                self.assertFalse((self.home / ".gemini/config/rules").exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACL / xattr")
+    def test_macos_acl_and_xattr_noop_keeps_original_inode(self):
+        (self.home / ".codex").mkdir()
+        install_local_mcp.install_all(home=self.home, hosts=["codex"])
+        target = self.home / ".codex/config.toml"
+        subprocess.run(["/bin/chmod", "+a", "everyone deny write", str(target)], check=True)
+        subprocess.run(["/usr/bin/xattr", "-w", "user.threadline-fixture", "keep", str(target)], check=True)
+        info = target.stat()
+        before = self.tree()
+        preview = install_local_mcp.install_all(home=self.home, dry_run=True, hosts=["codex"])
+        self.assertTrue(all(item["action"] == "unchanged" for item in preview["plan"]))
+        self.assertEqual(install_local_mcp.install_all(home=self.home, hosts=["codex"])["changed_files"], [])
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(target.stat().st_ino, info.st_ino)
+        self.assertEqual(target.stat().st_ctime_ns, info.st_ctime_ns)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS provenance xattr")
+    def test_macos_only_ignores_exact_system_provenance_attribute(self):
+        self.write(".codex/config.toml", "setting = true\n")
+
+        def attr_list(names):
+            def flistxattr(_fd, dest, _size, _flags):
+                if dest is not None:
+                    ctypes.memmove(dest, names, len(names))
+                return len(names)
+            return flistxattr
+
+        with patch.object(install_files._libc, "flistxattr",
+                          side_effect=attr_list(b"com.apple.provenance.local\0")):
+            with self.assertRaisesRegex(ValueError, "xattr"):
+                install_local_mcp.install_all(home=self.home, dry_run=True, hosts=["codex"])
+        with patch.object(install_files._libc, "flistxattr",
+                          side_effect=attr_list(b"com.apple.provenance\0")):
+            preview = install_local_mcp.install_all(home=self.home, dry_run=True, hosts=["codex"])
+            result = install_local_mcp.install_all(home=self.home, hosts=["codex"])
+        self.assertEqual(preview["plan"], result["plan"])
+        self.assertEqual(len(result["changed_files"]), 2)
 
     def test_symlink_and_hardlink_targets_are_rejected(self):
         real = self.write("local-data", "contents")

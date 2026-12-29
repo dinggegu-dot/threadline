@@ -176,6 +176,16 @@ _DSH_LEGACY = ("# AUTOLOOP_BRIDGE_MCP_START", "# AUTOLOOP_BRIDGE_MCP_END")
 _YAML_ROW = re.compile(r"(?P<indent> *)(?P<item>- +)?(?P<key>[\w.-]+):(?: +(?P<value>.*))?$")
 
 
+def _contains_unmanaged_dsh_id(value: object) -> bool:
+    if isinstance(value, dict):
+        return value.get("id") == "mcp-threadline" or any(
+            _contains_unmanaged_dsh_id(child) for child in value.values()
+        )
+    if isinstance(value, list):
+        return any(_contains_unmanaged_dsh_id(child) for child in value)
+    return False
+
+
 def _check_dsh_patch(text: str) -> None:
     """允许补丁常用的块列表、映射和 JSON 行内值，复杂 YAML 交由用户处理。"""
     frames = [(0, None)]  # None 为列表，set 为当前映射已使用的键。
@@ -219,7 +229,7 @@ def _check_dsh_patch(text: str) -> None:
         elif value.startswith(("'", ">", "|", "!", "&", "*", "%", "@", "`")) or ": " in decoded:
             raise ValueError("DSH 补丁用了不支持的 YAML 值")
         prev_empty = not value or value.startswith("#")
-        if key == "id" and decoded == "mcp-threadline":
+        if _contains_unmanaged_dsh_id({key: decoded}):
             raise ValueError("DSH 补丁含未受管的 mcp-threadline 项")
 
 
@@ -265,6 +275,9 @@ def _plan(root: int, home: Path, selected: set[str]) -> tuple[list[Edit], list[s
             if original and not raw and label in ("antigravity_mcp", "claude_json"):
                 raise ValueError("JSON 文件为空")
             data = convert(raw).encode("utf-8")
+            if original and original.data != data and original.restrictions:
+                details = "、".join(original.restrictions)
+                raise ValueError(f"无法安全保留文件元数据（{details}），已停止安装")
         except (OSError, ValueError, OverflowError, RecursionError) as exc:
             raise ValueError(f"{home / location}：{exc}") from exc
         edits.append(Edit(label, parts, original, data, parents))
