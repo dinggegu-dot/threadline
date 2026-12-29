@@ -1,4 +1,5 @@
 """实际文件、SQLite 与替身对端。预览不执行命令、不更改两个工作目录。"""
+import json
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -396,3 +397,45 @@ class ReviewTests(unittest.TestCase):
             self.act("undo")
         self.assertEqual(attr("-p", key), "keep")
         self.assertEqual(self.path.read_text(), self.original.replace("one", "ONE"))
+
+    def test_legacy_modes_are_inferred_for_existing_files_only(self):
+        def legacy_apply():
+            self.delegate()
+            path = Path(self.act("apply")["undo_bundle_path"]) / "manifest.json"
+            data = json.loads(path.read_text())
+            data.pop("post_apply_modes")
+            path.write_text(json.dumps(data))
+
+        self.path.chmod(0o644)
+        legacy_apply()
+        self.path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "权限"):
+            self.act("undo")
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.path.chmod(0o644)
+        self.assertTrue(self.act("undo")["undone"])
+
+        def add(root, _kwargs):
+            (root / "added").write_text("new")
+            return {}
+        self.driver.step_handlers = [add]
+        legacy_apply()
+        with self.assertRaisesRegex(ValueError, "未记录新增文件"):
+            self.act("undo")
+        self.assertEqual((self.ws / "added").read_text(), "new")
+        self.assertTrue(self.act("undo", force=True)["undone"])
+
+    def test_legacy_rollback_is_retryable_without_accumulating_patch_files(self):
+        self.ws = self.root / "repository"
+        _init_git_repo(self.ws)
+        self.path = self.ws / "note"
+        ticket = self.svc.peer_try_in_worktree(self.ws, "add note", target_runtime="codex")
+        for _ in range(2):
+            with patch.object(self.svc.ledger, "update_exchange_status", side_effect=sqlite3.OperationalError("busy")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.act("apply", task_slug=ticket["exchange_id"])
+            self.assertFalse(self.path.exists())
+            self.assertFalse(list(self.paths.backups_dir.iterdir()))
+        applied = self.act("apply", task_slug=ticket["exchange_id"])
+        self.assertTrue(applied["applied"])
+        self.assertEqual(list(self.paths.backups_dir.iterdir()), [Path(applied["backup_patch"])])

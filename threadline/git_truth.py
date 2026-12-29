@@ -804,6 +804,7 @@ def apply_worktree_changeset(
                 files[rel] = (None, 0, None)
         main_diff = _git(repo_root, "diff", "--binary", "HEAD", check=True).stdout
         scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=backups_dir))
+        backup_file = None
         try:
             with tempfile.NamedTemporaryFile(prefix=f"pre-apply-{exchange_id}-", suffix=".patch",
                                              dir=backups_dir, delete=False) as stream:
@@ -813,6 +814,8 @@ def apply_worktree_changeset(
         except RecoveryRequired:
             raise
         except BaseException:
+            if backup_file is not None:
+                backup_file.unlink(missing_ok=True)
             shutil.rmtree(scratch)
             raise
         warnings = []

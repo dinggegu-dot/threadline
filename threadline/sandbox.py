@@ -1022,6 +1022,13 @@ def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: boo
 
     post_hashes: dict[str, str] = dict(manifest.get("post_apply_hashes") or {})
     post_modes = manifest.get("post_apply_modes")
+    if post_modes is None and not force:
+        # 5.1 写回时原有文件沿用原权限，新增文件的权限则无从推断。
+        if manifest["added_by_apply"]:
+            raise ValueError("旧版撤回包未记录新增文件的权限。请先备份并核对这些文件，再决定是否强制撤回。")
+        post_modes = {
+            rel: int(info["mode"]) & 0o777 for rel, info in manifest["existed_before"].items() if rel in post_hashes
+        }
     if post_modes is not None and set(post_modes) != set(post_hashes):
         raise ValueError("备份权限清单不完整")
     files = {}
