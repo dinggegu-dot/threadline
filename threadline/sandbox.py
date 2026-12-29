@@ -25,7 +25,7 @@ from .file_clone import copy_entry_cow as _copy_entry_cow
 from .file_transaction import (RecoveryRequired, checked_path, commit_files, file_hash,
                                remove_empty_dirs, storage_lock)
 from .config import (FORBIDDEN_HOME_SUBPATHS, atomic_write_private_json, is_forbidden_path,
-                     owner_home, redact_secrets)
+                     owner_home, redact_secrets, validate_workspace)
 from .merge_plan import MergePlan, build_plan, prepared_sources, verification_overlay
 from .git_truth import _git, create_isolated_worktree, find_git_root, remove_isolated_worktree
 
@@ -162,6 +162,20 @@ def _seal_path(root: Path) -> Path:
     return root.with_name("." + root.name + ".seal")
 
 
+def original_workspace(meta: dict[str, Any], home: Path) -> Path:
+    """验收范围始终相对派单目录。若原路径已被重定向，不可跟随到另一份文件。"""
+    primary = Path(meta["primary_root"])
+    workspace = Path(meta["workspace"])
+    try:
+        actual = validate_workspace(workspace, home=home)
+        if (actual == workspace == primary / meta["rel_sub"]
+                and (find_git_root(actual) or actual) == primary):
+            return workspace
+    except (ValueError, OSError, RuntimeError):
+        pass
+    raise ValueError("原始工作目录已移动、被重定向或不再属于同一项目，请核对后重新派单。")
+
+
 def load_sandbox_metadata(sandbox_path: Path) -> dict[str, Any] | None:
     # 执行端可写整个沙箱，不能仅凭沙箱里的 JSON 决定合入目标、挂载和临时路径。
     root = sandbox_path.resolve(strict=True)
@@ -178,6 +192,8 @@ def load_sandbox_metadata(sandbox_path: Path) -> dict[str, Any] | None:
     data = json.loads(raw)
     if str(root) != data["sandbox_root"]:
         raise ValueError("隔离沙箱与元数据路径不符")
+    if data["rel_sub"]:
+        checked_path(root, data["rel_sub"])
     for name in SANDBOX_INTERNAL_NAMES:
         checked_path(root, name)
     for link in data["hydrated_links"]:
@@ -326,9 +342,10 @@ def create_isolated_sandbox(
             pass
 
     main_baseline_hashes = initial_hashes
+    # Git 不跟踪空目录。静默退回根目录会把相对路径解释为另一个文件。
+    exec_cwd = checked_path(sandbox_root, rel_sub) if rel_sub else sandbox_root
     if rel_sub:
-        checked_path(sandbox_root, rel_sub)
-    exec_cwd = (sandbox_root / rel_sub) if rel_sub and (sandbox_root / rel_sub).is_dir() else sandbox_root
+        exec_cwd.mkdir(parents=True, exist_ok=True)
 
     meta: dict[str, Any] = {
         "kind": kind,
@@ -858,6 +875,7 @@ def pre_rebase_and_apply_sandbox(
     if expected_digest and cs["digest"] != expected_digest:
         raise ValueError("沙箱内容与已验收的变更不符，请先返工验收")
     primary = Path(meta["primary_root"]).resolve(strict=True)
+    workspace = original_workspace(meta, home)
     hydrated = {link["rel_path"] for link in meta["hydrated_links"]}
     current_modes: dict[str, int] = {}
     current = _capture_flat_tree_hashes(primary, ignore_rels=hydrated, home=home, modes=current_modes)
@@ -867,13 +885,20 @@ def pre_rebase_and_apply_sandbox(
     if review_token is not None and review_token != plan.review_token:
         raise ValueError("预览已过期或与当前工单不符。请重新 preview 并确认最新改动。")
     blocked = plan.blocked()
-    if not blocked and contract and contract.get("verbatim_locks"):
+    if contract:
         checks = check_file_scope_and_locks(
-            root, cs, primary_root=primary, workspace=Path(meta["workspace"]),
-            touch_files=contract.get("touch_files") or [], verbatim_locks=contract["verbatim_locks"],
+            root, cs, primary_root=primary, workspace=workspace,
+            touch_files=contract.get("touch_files") or [], forbidden_files=contract.get("forbidden_files") or [],
+            verbatim_locks=contract.get("verbatim_locks") or [],
             overlay=plan.overlay,
         )
-        if not checks["locks_ok"]:
+        if not checks["scope_ok"]:
+            blocked = {
+                "scope_failed": True, "forbidden_hits": checks["forbidden_hits"],
+                "out_of_scope_hits": checks["out_of_scope_hits"],
+                "reason": "改动超出原工单允许的文件范围。请恢复越界文件后重新验收。", "next_action": "iterate",
+            }
+        elif not blocked and not checks["locks_ok"]:
             blocked = {"combined_verify_failed": True, "reason": "合并后缺少必须保留的原文，请返工后再合入。"}
     if preview:
         return plan.preview(blocked)

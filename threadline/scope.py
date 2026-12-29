@@ -13,11 +13,32 @@ from .ast_slicer import parse_file_symbol_spec
 _GLOB = re.compile(r"[*?\[]")
 
 
+def scope_entries(values: list[str] | None) -> list[str]:
+    """省略列表表示不限制。显式空白条目不能静默扩大授权。"""
+    if values is None:
+        return []
+    if not isinstance(values, (tuple, list)) or any(not isinstance(v, str) or not v.strip() for v in values):
+        raise ValueError("文件范围必须是非空路径列表。无需限制时请省略该参数。")
+    return [value.strip() for value in values]
+
+
+def task_contract(head: dict) -> dict:
+    """损坏的旧记录仍可列出和丢弃，不能按无限制工单继续执行。"""
+    spec = head.get("spec")
+    for key in ("touch_files", "forbidden_files", "verify_cmds", "verbatim_locks"):
+        if key == "verbatim_locks" and head.get("kind") == "elevate":
+            continue
+        values = spec.get(key) if isinstance(spec, dict) else None
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
+            raise ValueError(f"工单契约缺少有效的 {key}，请核对原任务并重新派单。")
+    return dict(spec)
+
+
 def normalize_scope_pattern(raw: str, primary_root: Path, workspace: Path) -> str:
     """把工作目录相对或项目内的绝对范围转换成项目根相对范围。"""
     path_text, symbol = parse_file_symbol_spec(raw)
     if not path_text:
-        return ""
+        raise ValueError("文件范围不能为空")
     if "\0" in path_text:
         raise ValueError("文件范围不能包含空字符")
     path = Path(path_text).expanduser()

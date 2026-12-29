@@ -56,13 +56,14 @@ from .sandbox import (
     compute_sandbox_changeset,
     create_isolated_sandbox,
     load_sandbox_metadata,
+    original_workspace,
     pre_rebase_and_apply_sandbox,
     prune_threadline_storage,
     remove_isolated_sandbox,
     run_isolated_verify_cmds,
     undo_applied_bundle,
 )
-from .scope import normalize_scope_pattern, patterns_overlap
+from .scope import normalize_scope_pattern, patterns_overlap, scope_entries, task_contract
 from .supervision import run_supervised_rounds
 from .visual_probe import NoPreviewEntry, capture_visual_reality
 from .worker import finish_job, read_recent_run_events, spawn_detached_job
@@ -2228,8 +2229,16 @@ class BridgeService:
                     continue
                 if head.get("project_key") != str(primary_root):
                     continue  # 已关联的另一项目可能有同名文件。
-                workspace = Path(head["workspace"])
-                paths = (head.get("spec") or {}).get("touch_files") or []
+                spec = head.get("spec") or {}
+                workspace = Path(spec.get("scope_workspace") or head["workspace"])
+                if head.get("kind") == "iterate" and not spec.get("scope_workspace"):
+                    # 旧版返工可能把调用窗口记成派单目录，兼容读取封存的原始目录。
+                    path = Path(head["worktree_path"])
+                    if path.is_dir() and not path.is_symlink() and path.parent == self.paths.worktrees_dir:
+                        meta = load_sandbox_metadata(path)
+                        if meta:
+                            workspace = original_workspace(meta, self.paths.home)
+                paths = spec.get("touch_files") or []
                 patterns = [normalize_scope_pattern(x, primary_root, workspace) for x in paths]
                 # 快照中的路径已经相对于项目根，不能再拼一次工单所在的子目录。
                 patterns.extend((head.get("snapshot") or {}).get("changed_files") or [])
@@ -2295,9 +2304,9 @@ class BridgeService:
         primary_root = git_root.resolve() if git_root is not None else ws.resolve()
 
         clean_non_goals = [str(x).strip() for x in (non_goals or []) if str(x).strip()]
-        clean_touch = [str(x).strip() for x in (touch_files or []) if str(x).strip()]
+        clean_touch = scope_entries(touch_files)
         clean_reuse = [str(x).strip() for x in (must_reuse or []) if str(x).strip()]
-        clean_forbid = [str(x).strip() for x in (forbidden_files or []) if str(x).strip()]
+        clean_forbid = scope_entries(forbidden_files)
         clean_locks = [str(x) for x in (verbatim_locks or []) if isinstance(x, str) and x.strip()]
         clean_cmds = [str(x).strip() for x in (verify_cmds or []) if str(x).strip()]
         clean_cases = [str(x).strip() for x in (required_cases or []) if str(x).strip()]
@@ -2386,8 +2395,17 @@ class BridgeService:
                 meta = load_sandbox_metadata(src)
                 if not meta or Path(meta["primary_root"]).resolve() != primary_root:
                     raise ValueError("前序工单的沙箱元数据缺失或工作区不符")
-                if compute_sandbox_changeset(src, meta)["digest"] != stack_head.get("worktree_digest"):
+                base_changes = compute_sandbox_changeset(src, meta, max_diff_chars=0)
+                if base_changes["digest"] != stack_head.get("worktree_digest"):
                     raise ValueError("前序工单验收后发生变化，请重新核对")
+                parent_spec = task_contract(stack_head)
+                if not check_file_scope_and_locks(
+                    src, base_changes, primary_root=primary_root,
+                    workspace=original_workspace(meta, self.paths.home),
+                    touch_files=parent_spec["touch_files"], forbidden_files=parent_spec["forbidden_files"],
+                    verbatim_locks=parent_spec.get("verbatim_locks", []),
+                )["passed"]:
+                    raise ValueError("前序工单不再满足原始契约，请先返工")
             sb_meta = create_isolated_sandbox(
                 ws,
                 sb_dest,
@@ -2640,7 +2658,13 @@ class BridgeService:
         if Path(sb_meta["primary_root"]).resolve() != (find_git_root(ws) or ws).resolve():
             raise ValueError("返工目标与当前工作区不符")
 
-        spec = dict(parent.get("spec") or {})
+        ws = original_workspace(sb_meta, self.paths.home)
+        linked = self._linked_for(ws)
+        if (Path(sb_meta["exec_cwd"]) != sb_root / sb_meta["rel_sub"]
+                or not Path(sb_meta["exec_cwd"]).is_dir()):
+            raise ValueError("旧隔离区的执行目录与原始工作目录不符，请重新派单")
+        spec = task_contract(parent)
+        spec["scope_workspace"] = str(ws)
         norm_mode = normalize_output_mode(spec.get("output_mode") or "code")
         total_cap = max(0, min(2, int(spec.get("auto_fix_rounds", 2))))
         prev_auto_used = int(parent.get("auto_fix_used") or 0)
@@ -2901,14 +2925,13 @@ class BridgeService:
             }, ws, linked, sandbox=sb_root)
 
         preview = norm_act == "preview"
-        spec = head.get("spec") or {}
-        verify_cmds = list(spec.get("verify_cmds") or [])
         if head["kind"] != "try_worktree":
             meta = load_sandbox_metadata(sb_root)
             if not meta or not head.get("worktree_digest"):
                 raise ValueError("工单缺少沙箱元数据或验收指纹，拒绝降级合入")
             if Path(meta["primary_root"]).resolve() != (find_git_root(ws) or ws).resolve():
                 raise ValueError("合入目标与当前工作区不符")
+            spec = task_contract(head)
             if head["status"] != "ready" or (head.get("verify_report") or {}).get("passed") is not True:
                 if preview:
                     return self._attach_pulse({
@@ -2922,7 +2945,7 @@ class BridgeService:
                 backups_dir=self.paths.backups_dir,
                 task_slug=slug,
                 exchange_id=head["id"],
-                verify_cmds=verify_cmds,
+                verify_cmds=spec["verify_cmds"],
                 home=self.paths.home,
                 force=force,
                 verify_timeout_sec=verify_timeout_sec,
@@ -3014,8 +3037,8 @@ class BridgeService:
 
         git_root = find_git_root(ws)
         primary_root = git_root.resolve() if git_root is not None else ws.resolve()
-        clean_front = [str(x).strip() for x in (frontend_files or []) if str(x).strip()]
-        clean_forbid = [str(x).strip() for x in (forbidden_files or []) if str(x).strip()]
+        clean_front = scope_entries(frontend_files)
+        clean_forbid = scope_entries(forbidden_files)
         clean_cmds = [str(x).strip() for x in (verify_cmds or []) if str(x).strip()]
 
         _resources.enter_context(self._reserve_dispatch(
