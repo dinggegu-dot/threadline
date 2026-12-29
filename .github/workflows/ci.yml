@@ -19,4 +19,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: /usr/bin/python3 -B scripts/check.py
+      - name: Check tracked files, documentation and pull request history
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n "$BASE_SHA" ]]; then
+            /usr/bin/python3 -B scripts/check_repository.py --since "$BASE_SHA"
+            git diff --check "$BASE_SHA" HEAD
+          else
+            /usr/bin/python3 -B scripts/check_repository.py
+          fi
+      - name: Check isolation and protocol support
+        run: /usr/bin/python3 -B -m threadline doctor
+      - name: Run the offline test suite
+        run: /usr/bin/python3 -B scripts/check.py

@@ -15,3 +15,13 @@ private.json
 master.key
 .DS_Store
 /网页工作台/assets/odyssey
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.jsonl
+*.pem
+*.backup-threadline-*
+*.spec.json
+*.claim
+/harnesses.json
+/.coverage
