@@ -12,8 +12,18 @@ import time
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from threadline import VALID_DEPTHS
+from threadline import VALID_DEPTHS, __version__
+from threadline.tools import TOOLS
 from threadline.service import BridgeService
+
+
+def _review_and_apply_sample(svc: BridgeService, demo_ws: Path, slug: str) -> dict:
+    """联调仅在探针创建的样本上合入，按当前版本再次核对验收结果。"""
+    review = svc.peer_apply(demo_ws, action="preview", task_slug=slug)
+    if not review["can_apply"]:
+        raise RuntimeError(f"样本预览未通过：{review.get('reason')}")
+    return svc.peer_apply(demo_ws, action="apply", task_slug=review["exchange_id"],
+                          review_token=review["review_token"])
 
 
 def _run_delegate_loop(host: str, target: str, depth: str) -> int:
@@ -78,7 +88,7 @@ def _run_delegate_loop(host: str, target: str, depth: str) -> int:
         assert d2["gate_report"]["passed"], f"Step 2 gate failed: {d2['gate_report']}"
 
         print("\n=== [Step 3 | peer_apply(apply) -> peer_apply(undo)] 安全合入与逐字节无损撤回 ===")
-        ap = svc.peer_apply(demo_ws, action="apply", task_slug="clamp-v1")
+        ap = _review_and_apply_sample(svc, demo_ws, "clamp-v1")
         assert ap["applied"], f"apply failed: {ap}"
         applied_code = (demo_ws / "calc.py").read_text(encoding="utf-8")
         assert "low" in applied_code and "算账要落到具体口径上" in applied_code
@@ -141,7 +151,7 @@ def _run_elevate_ui_loop(host: str, target: str, depth: str) -> int:
         assert "RAW_DB_SYNC_TABLE_DUMP" in (demo_ws / "index.html").read_text(encoding="utf-8"), "主目录合入前必须零修改"
 
         print("\n=== [Step 2 | peer_apply(apply)] 合入干净源码并验证沙箱、截图与 Chrome 临时目录 100% 物理清除 ===")
-        ap = svc.peer_apply(demo_ws, action="apply", task_slug="ui-rescue")
+        ap = _review_and_apply_sample(svc, demo_ws, "ui-rescue")
         assert ap["applied"] and ap["sandbox_cleaned"], f"Apply cleanup failed: {ap}"
         # 核验零工程垃圾残留
         ws_files = sorted(p.name for p in demo_ws.iterdir())
@@ -197,9 +207,9 @@ def main() -> int:
     if args.mode == "panel":
         res = svc.peer_panel(
             ws,
-            "核查 Threadline v4 的 12 项 MCP 工具契约与多引擎安全沙箱边界是否严谨一致。",
+            f"核查 Threadline {__version__} 的 {len(TOOLS)} 项 MCP 工具契约与多引擎安全沙箱边界是否严谨一致。",
             mode="audit",
-            focus_files=[str(REPO_ROOT / "threadline" / "mcp_server.py"), str(REPO_ROOT / "README.md")],
+            focus_files=[str(REPO_ROOT / "threadline" / "tools.py"), str(REPO_ROOT / "README.md")],
             depth=args.depth,
             timeout_sec=150,
         )
@@ -210,8 +220,8 @@ def main() -> int:
     t1 = time.perf_counter()
     r1 = svc.peer_audit(
         ws,
-        "请基于已预内联的 README.md 与 threadline/mcp_server.py 核查 v4.0 的 12 个工具定义、安全注解与边界是否完全一致，简明输出。",
-        focus_files=[str(REPO_ROOT / "README.md"), str(REPO_ROOT / "threadline" / "mcp_server.py")],
+        f"请基于已预内联的 README.md 与 threadline/tools.py 核查 {__version__} 的 {len(TOOLS)} 个工具定义、安全注解与边界是否完全一致，简明输出。",
+        focus_files=[str(REPO_ROOT / "README.md"), str(REPO_ROOT / "threadline" / "tools.py")],
         target_runtime=args.target,
         depth=args.depth,
         timeout_sec=150,
@@ -224,7 +234,7 @@ def main() -> int:
     r2 = svc.peer_reply(
         ws,
         "latest",
-        "请确认刚才第 1 轮审计中工具总数是否为 12 个，以及 peer_jobs 的 readOnlyHint=true / openWorldHint=false 是否一致。",
+        f"请确认刚才第 1 轮审计中工具总数是否为 {len(TOOLS)} 个，以及 peer_jobs 的 readOnlyHint=true / openWorldHint=false 是否一致。",
         depth=args.depth,
         timeout_sec=120,
     )

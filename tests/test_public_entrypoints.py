@@ -194,3 +194,18 @@ class ProcessTests(unittest.TestCase):
         replies = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual([r["error"]["code"] for r in replies[:-1]], [-32700] * 4)
         self.assertEqual(replies[-1]["result"], {})
+
+    def test_doctor_checks_isolation_and_never_opens_user_ledger(self):
+        result = json.loads(self.run_cli("doctor", "--json").stdout)
+        self.assertTrue(result["passed"])
+        self.assertEqual([c["id"] for c in result["checks"]], ["git", "protocol", "storage", "isolation"])
+        self.assertFalse(result["host_login_checked"])
+        self.assertFalse(self.state.exists())
+
+    def test_doctor_reports_missing_isolation_instead_of_downgrading(self):
+        with patch("threadline.doctor._isolation_check", side_effect=RuntimeError("disabled")):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(cli.main(["doctor", "--json"]), 1)
+        data = json.loads(output.getvalue())
+        self.assertFalse(data["passed"])
+        self.assertTrue(data["checks"][-1]["hint"])

@@ -40,6 +40,9 @@ def build_parser() -> argparse.ArgumentParser:
     demo.add_argument("--conflict", action="store_true", help="演练同一行手改冲突，保留用户的编辑")
     demo.add_argument("--json", action="store_true", help="输出机器可读的演练结果")
 
+    doctor = sub.add_parser("doctor", help="离线检查 Git、MCP、临时账本和 macOS 隔离能力")
+    doctor.add_argument("--json", action="store_true", help="输出机器可读的检查结果")
+
     p_status = sub.add_parser("status", help="查看全部已接入软件状态、模型、别名、关联目录及最新进度")
     p_status.add_argument("--workspace", help="目标项目目录或已注册短别名")
     p_status.add_argument("--verbose", action="store_true")
@@ -232,6 +235,11 @@ def main(argv: list[str] | None = None) -> int:
     state = args.pop("state_dir")
     host = args.pop("host_runtime")
     try:
+        if cmd == "doctor":
+            from .doctor import diagnose, render_diagnosis
+            report = diagnose()
+            print(json.dumps(report, ensure_ascii=False) if args["json"] else render_diagnosis(report))
+            return 0 if report["passed"] else 1
         if cmd == "demo":
             from .demo import render_demo, run_demo
             report = run_demo(conflict=args["conflict"])
