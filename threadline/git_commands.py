@@ -22,7 +22,7 @@ def git(repo: Path, *args: str, input_bytes: bytes | None = None, check: bool = 
     return subprocess.run(
         # 内容改回原状但时间戳不同，diff 仍可能绕过可选锁刷新索引。
         ["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false",
-         "-c", "diff.autoRefreshIndex=false", *args],
+         "-c", "diff.autoRefreshIndex=false", "-c", "core.hooksPath=/dev/null", *args],
         cwd=str(repo), env={key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV},
         input=input_bytes, capture_output=True, check=check, timeout=timeout,
     )

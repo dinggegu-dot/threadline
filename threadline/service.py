@@ -293,7 +293,8 @@ class BridgeService:
                     # 主动保留时从本次合入重新计算闲置时间，避免同次 GC 立即删除。
                     os.utime(sandbox, follow_symlinks=False)
                 else:
-                    remove_isolated_sandbox(ws, sandbox)
+                    remove_isolated_sandbox(Path(sandbox_head["workspace"]), sandbox,
+                                            expected_identity=(sandbox_head.get("snapshot") or {}).get("sandbox_identity"))
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 detail = "未能延长隔离区保留期" if retain else "隔离区未完全清理"
                 warnings.append(f"工单已结单，{detail}，请核对：{sandbox}")
@@ -1818,9 +1819,9 @@ class BridgeService:
         baseline_note = (
             f"隔离工作树已自动携带主工作区 {main_dirty_count} 项未提交改动并建立独立基线（{base_sha[:10]}），Changeset 仅包含对端新增修改。"
             if (main_dirty_count and include_dirty) else (
-                f"隔离工作树基于当前 HEAD（{base_sha[:10]}）创建，共享 Git 对象库；主工作区当前有 {main_dirty_count} 项未提交/未跟踪改动，未带入该工作树。"
+                f"隔离工作树基于当前 HEAD（{base_sha[:10]}）创建。原仓的 {main_dirty_count} 项未提交或未跟踪改动未带入工作树。"
                 if main_dirty_count else
-                f"隔离工作树基于当前干净 HEAD（{base_sha[:10]}）创建，共享 Git 对象库。"
+                f"隔离工作树基于当前干净 HEAD（{base_sha[:10]}）创建。新提交仅写入隔离目录。"
             )
         )
         return {

@@ -1,0 +1,117 @@
+"""即使执行方自行提交，项目的索引、提交对象和引用也不应被试改污染。"""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from test_git_truth import _init_git_repo
+from test_v5_supervised_delegation import _ScriptedSandboxDriver
+from threadline.config import BridgePaths
+from threadline.git_truth import create_isolated_worktree, remove_isolated_worktree
+from threadline.service import BridgeService
+
+
+def git(root, *args):
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True).stdout
+
+
+def snapshot(root):
+    return {str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_ino)
+            for p in root.rglob("*") if p.is_file() and not p.is_symlink()}
+
+
+class GitIsolationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "仓库 with spaces"
+        env = patch.dict(os.environ, {"HOME": str(self.root), "THREADLINE_HOME": str(self.root)})
+        env.start()
+        self.addCleanup(env.stop)
+        _init_git_repo(self.repo)
+        self.paths = BridgePaths.detect(home=self.root, ledger_dir=self.root / "state")
+
+    def test_dirty_snapshot_and_peer_commit_leave_no_trace_in_source_even_during_dispatch(self):
+        (self.repo / ".git/info/exclude").write_text("local-cache\n")
+        (self.repo / "local-cache").write_text("not for dispatch")
+        (self.repo / "app.py").write_text("staged\n")
+        git(self.repo, "add", "app.py")
+        (self.repo / "app.py").write_text("newer unstaged\n")
+        (self.repo / "extra").write_text("untracked")
+        before = snapshot(self.repo)
+
+        def change(cwd, _):
+            self.assertEqual(snapshot(self.repo), before)
+            self.assertEqual(git(cwd, "remote"), b"")
+            self.assertEqual(git(cwd, "status", "--porcelain"), b"")
+            self.assertFalse((cwd / "local-cache").exists())
+            self.assertEqual((cwd / "app.py").read_text(), "newer unstaged\n")
+            self.assertEqual((cwd / "extra").read_text(), "untracked")
+            (cwd / "local-cache").write_text("created by verification")
+            (cwd / "app.py").write_text("review me\n")
+            git(cwd, "add", "-A")
+            git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "peer")
+            git(cwd, "branch", "only-in-the-sandbox")
+            return {}
+
+        service = BridgeService(paths=self.paths, codex_driver=_ScriptedSandboxDriver("codex", [change]))
+        ticket = service.peer_delegate(self.repo, "test", touch_files=["app.py"])
+        self.assertEqual(snapshot(self.repo), before)
+        self.assertEqual(ticket["status"], "ready")
+        review = service.peer_apply(self.repo, action="preview")
+        self.assertEqual(review["modified"], ["app.py"])
+        self.assertEqual(snapshot(self.repo), before)
+        self.assertTrue(service.peer_apply(self.repo, action="discard")["sandbox_cleaned"])
+        self.assertEqual(snapshot(self.repo), before)
+        self.assertFalse(list(self.paths.worktrees_dir.iterdir()))
+
+    def test_linked_source_with_detached_head_supports_apply_and_undo(self):
+        linked = self.root / "other"
+        git(self.repo, "worktree", "add", "--quiet", "--detach", str(linked), "HEAD")
+        before = snapshot(self.repo), (linked / ".git").read_bytes()
+
+        def change(cwd, _):
+            (cwd / "app.py").write_text("edited\n")
+            return {}
+
+        service = BridgeService(paths=self.paths, codex_driver=_ScriptedSandboxDriver("codex", [change]))
+        service.peer_delegate(linked, "edit")
+        review = service.peer_apply(linked, action="preview")
+        self.assertTrue(service.peer_apply(linked, action="apply", review_token=review["review_token"])["applied"])
+        self.assertEqual((linked / "app.py").read_text(), "edited\n")
+        service.peer_apply(linked, action="undo")
+        self.assertEqual((linked / "app.py").read_bytes(), (self.repo / "app.py").read_bytes())
+        self.assertEqual((snapshot(self.repo), (linked / ".git").read_bytes()), before)
+
+    def test_standalone_repository_is_not_a_disposable_checkout(self):
+        other = self.root / "other"
+        _init_git_repo(other)
+        before = snapshot(other)
+        with self.assertRaises(ValueError):
+            remove_isolated_worktree(self.repo, other)
+        self.assertEqual(before, snapshot(other))
+
+    def test_private_checkout_keeps_local_line_endings(self):
+        git(self.repo, "config", "--local", "core.autocrlf", "true")
+        checkout, _ = create_isolated_worktree(self.repo, self.root / "copy")
+        self.assertTrue((checkout / "app.py").read_bytes().endswith(b"\r\n"))
+        self.assertEqual(git(checkout, "status", "--porcelain"), b"")
+        remove_isolated_worktree(self.repo, checkout)
+
+    def test_failed_dispatch_cleans_only_the_private_checkout(self):
+        (self.repo / "app.py").write_text("local\n")
+        before = snapshot(self.repo)
+        with self.assertRaises((ValueError, RuntimeError, subprocess.CalledProcessError)):
+            create_isolated_worktree(self.repo, self.root / "failed", ref="missing-branch")
+        self.assertFalse((self.root / "failed").exists())
+        self.assertEqual(snapshot(self.repo), before)
+
+    def test_old_linked_checkout_can_still_be_removed(self):
+        old = self.root / "old"
+        git(self.repo, "worktree", "add", "--quiet", "--detach", str(old), "HEAD")
+        remove_isolated_worktree(self.repo, old)
+        self.assertFalse(old.exists())
+        self.assertNotIn(os.fsencode(old), git(self.repo, "worktree", "list", "--porcelain"))

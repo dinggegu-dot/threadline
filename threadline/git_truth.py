@@ -24,6 +24,7 @@ import time
 import tempfile
 from typing import Any, Callable, Iterable
 
+from . import git_checkout
 from .file_transaction import RecoveryRequired, checked_path, commit_files, file_hash, storage_lock
 from .git_commands import changed_paths, git as _git
 from .config import fast_git_root, is_forbidden_path, redact_secrets
@@ -531,23 +532,19 @@ def create_isolated_worktree(
     include_dirty: bool = False,
     home: Path | None = None,
 ) -> tuple[Path, str]:
-    """零拷贝拉出 detach 隔离 Git Worktree；include_dirty=True 时自动镜像主工作区未提交脏改动并建立隔离基线提交。"""
+    """创建独立 Git 工作树。未提交的改动仅在隔离目录内建立基线提交。"""
     repo_root = find_git_root(repo)
     if repo_root is None:
         raise ValueError(f"目录不是有效的 Git 仓库，无法创建隔离 worktree：{repo}")
     if not isinstance(ref, str) or not ref or ref.startswith("-") or not _SAFE_GIT_REF_RE.fullmatch(ref):
         raise ValueError(f"无效的 Git 引用：{ref}")
-    dest_path = dest.expanduser().resolve()
-    if dest_path.exists():
+    dest_path = dest.expanduser().absolute()
+    if dest_path.is_symlink() or dest_path.exists():
         raise ValueError(f"目标隔离 worktree 已存在：{dest_path}")
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    res = _git(repo_root, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(dest_path), ref, timeout=30)
-    if res.returncode != 0:
-        detail = res.stderr.decode("utf-8", errors="replace").strip()[:240]
-        raise RuntimeError(f"创建隔离 worktree 失败：{detail}")
+    dest_path = dest_path.resolve()
+    base_sha = git_checkout.initialize(repo_root, dest_path, ref)
 
     try:
-        base_sha = git_head_sha(dest_path)
         if include_dirty:
             dirty_applied = False
             # 1. 镜像已跟踪文件的未提交差异（含暂存与工作区改动）
@@ -612,8 +609,12 @@ def create_isolated_worktree(
 
 def remove_isolated_worktree(repo: Path, dest: Path) -> None:
     repo_root = find_git_root(repo)
-    if repo_root is None:
+    if repo_root is None or dest.is_symlink():
         return
+    if (dest / ".git").is_dir():
+        git_checkout.remove_private(repo_root, dest.resolve())
+        return
+    # 5.1 与早期 5.2 的在途工单仍需解除主仓内的关联工作树登记。
     try:
         _git(repo_root, "worktree", "remove", "--force", str(dest.resolve()), timeout=20)
     except (OSError, subprocess.SubprocessError):

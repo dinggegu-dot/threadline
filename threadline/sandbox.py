@@ -318,27 +318,14 @@ def create_isolated_sandbox(
     tmp_dir.mkdir(parents=True, exist_ok=True)
     pycache_dir.mkdir(parents=True, exist_ok=True)
 
-    # 在 Git Worktree 的本地 info/exclude 中隐藏内部文件与水合软链，保持 git status 纯净
+    # 仅追加到本次新建的私有 .git，不向主仓写入忽略规则。
     if kind == "git_worktree":
-        git_ptr = sandbox_root / ".git"
-        try:
-            if git_ptr.is_file():
-                raw_gd = git_ptr.read_text(encoding="utf-8", errors="replace").strip()
-                if raw_gd.startswith("gitdir:"):
-                    gd_path = Path(raw_gd.split(":", 1)[1].strip())
-                    excl = gd_path / "info" / "exclude"
-                    excl.parent.mkdir(parents=True, exist_ok=True)
-                    ignore_lines = [
-                        SANDBOX_META_FILENAME,
-                        ".threadline-tmp/",
-                        ".threadline-pycache/",
-                        ".threadline-baseline/",
-                        *[f"/{item['rel_path']}" for item in hydrated_links],
-                    ]
-                    existing_excl = excl.read_text(encoding="utf-8", errors="replace") if excl.is_file() else ""
-                    excl.write_text(existing_excl.rstrip() + "\n" + "\n".join(ignore_lines) + "\n", encoding="utf-8")
-        except OSError:
-            pass
+        ignore_lines = [
+            f"/{SANDBOX_META_FILENAME}", "/.threadline-tmp/", "/.threadline-pycache/", "/.threadline-baseline/",
+            *[f"/{item['rel_path']}" for item in hydrated_links],
+        ]
+        with (sandbox_root / ".git/info/exclude").open("ab") as stream:
+            stream.write(("\n" + "\n".join(ignore_lines) + "\n").encode("utf-8"))
 
     main_baseline_hashes = initial_hashes
     # Git 不跟踪空目录。静默退回根目录会把相对路径解释为另一个文件。
