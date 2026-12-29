@@ -7,7 +7,6 @@ from __future__ import annotations
 import difflib
 from functools import wraps
 import selectors
-import fnmatch
 import hashlib
 import json
 import os
@@ -21,6 +20,7 @@ import tempfile
 import time
 from typing import Any, Callable, Iterable
 
+from .scope import normalize_scope_pattern as _normalize_scope_pattern, path_matches_pattern as _path_matches_pattern
 from .file_clone import copy_entry_cow as _copy_entry_cow
 from .file_transaction import (RecoveryRequired, checked_path, commit_files, file_hash,
                                remove_empty_dirs, storage_lock)
@@ -554,41 +554,6 @@ def compute_sandbox_changeset(
 # ---------------------------------------------------------------------------
 # 第 1 层确定性代码硬门禁：文件范围校验 + 原样字面量抽检 + Seatbelt 客观执行 verify_cmds
 # ---------------------------------------------------------------------------
-
-def _normalize_scope_pattern(raw: str, primary_root: Path, workspace: Path) -> str:
-    cleaned = str(raw or "").strip()
-    if ":" in cleaned and not Path(cleaned).exists():
-        cleaned = cleaned.split(":", 1)[0].strip()
-    if not cleaned:
-        return ""
-    p = Path(cleaned).expanduser()
-    if ".." in p.parts:
-        raise ValueError("文件范围不能包含上级路径")
-    cleaned = cleaned.removeprefix("./")
-    if p.is_absolute():
-        try:
-            return str(p.resolve().relative_to(primary_root.resolve()))
-        except ValueError:
-            return cleaned.lstrip("/")
-    if workspace.resolve() != primary_root.resolve():
-        try:
-            sub = str(workspace.resolve().relative_to(primary_root.resolve()))
-            cand = f"{sub}/{cleaned}"
-            if (primary_root / cand).exists() or not (primary_root / cleaned).exists():
-                return cand
-        except ValueError:
-            pass
-    return cleaned
-
-
-def _path_matches_pattern(rel_path: str, pat: str) -> bool:
-    norm_pat = pat.rstrip("/")
-    if not norm_pat or norm_pat == ".":
-        return True
-    if rel_path == norm_pat or rel_path.startswith(norm_pat + "/"):
-        return True
-    return fnmatch.fnmatch(rel_path, pat)
-
 
 def check_file_scope_and_locks(
     sandbox_root: Path,

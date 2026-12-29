@@ -22,7 +22,7 @@ from . import (
     normalize_task_slug,
     runtime_label,
 )
-from .ast_slicer import build_smart_context_slices, detect_sandbox_env_manifest, parse_file_symbol_spec
+from .ast_slicer import build_smart_context_slices, detect_sandbox_env_manifest
 from .config import (
     BridgePaths,
     discover_child_git_repos,
@@ -46,6 +46,7 @@ from .git_truth import (
 )
 from .ledger import VALID_PIN_CATEGORIES, VALID_SCOPES, BridgeLedger
 from .panel import synthesize_panel
+from .pending import reserve_work
 from .readers import latest_session_header, latest_session_snapshot, search_sessions
 from .response_schemas import (
     AUDIT_SCHEMA, DELEGATE_CODE_SCHEMA, ELEVATE_UI_SCHEMA, OPTIMIZE_SCHEMA, REPLY_SCHEMA, TRY_FIX_SCHEMA,
@@ -61,6 +62,7 @@ from .sandbox import (
     run_isolated_verify_cmds,
     undo_applied_bundle,
 )
+from .scope import normalize_scope_pattern, patterns_overlap
 from .supervision import run_supervised_rounds
 from .visual_probe import NoPreviewEntry, capture_visual_reality
 from .worker import finish_job, read_recent_run_events, spawn_detached_job
@@ -2189,87 +2191,50 @@ class BridgeService:
     # ------------------------------------------------------------------
     # 14. v5 核心闭环：peer_delegate / peer_iterate / peer_apply
     # ------------------------------------------------------------------
-    def _normalize_rel_prefix(self, raw_entry: str, primary_root: Path, ws: Path) -> str:
-        p_part, _ = parse_file_symbol_spec(raw_entry)
-        if not p_part:
-            return ""
-        cand = Path(p_part).expanduser()
-        if cand.is_absolute():
-            try:
-                return str(cand.resolve().relative_to(primary_root.resolve())).rstrip("/")
-            except ValueError:
-                return p_part.strip("/")
-        if ws.resolve() != primary_root.resolve():
-            try:
-                sub = str(ws.resolve().relative_to(primary_root.resolve()))
-                return f"{sub}/{p_part.removeprefix('./')}".rstrip("/")
-            except ValueError:
-                pass
-        return p_part.removeprefix("./").rstrip("/")
+    def _reserve_dispatch(
+        self, ws: Path, linked: tuple[Path, ...], *, primary_root: Path, new_slug: str,
+        touch_files: list[str], forbidden_files: list[str], background: bool,
+        stack_id: str = "", allow_overlap: bool = False,
+    ):
+        """前台在开始前登记。后台入队只做预检，由实际工作进程重新查重并占用。"""
+        for entry in forbidden_files:
+            normalize_scope_pattern(entry, primary_root, ws)
+        proposed = [normalize_scope_pattern(x, primary_root, ws) for x in touch_files]
+        request = {
+            "workspace": str(ws), "project_key": str(primary_root), "task_slug": new_slug,
+            "spec": {"touch_files": touch_files}, "status": "running",
+        }
 
-    @staticmethod
-    def _prefixes_overlap(pat_a: str, pat_b: str) -> bool:
-        a = pat_a.strip("/")
-        b = pat_b.strip("/")
-        if not a or not b or a == "." or b == ".":
-            return True
-        if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
-            return True
-        return False
-
-    def _check_parallel_overlap(
-        self,
-        ws: Path,
-        linked: tuple[Path, ...],
-        *,
-        primary_root: Path,
-        new_slug: str,
-        touch_files: list[str],
-        stack_on_slug: str = "",
-        allow_overlap: bool = False,
-    ) -> None:
-        """派单前文件交集雷达：防止同一项目两张并行工单同时改同一文件导致合入踩踏。"""
-        active_heads = self.ledger.list_delegation_heads(ws, linked_workspaces=linked, include_closed=False, limit=None, summary_only=True)
-        for h in active_heads:
-            h_slug = (h.get("task_slug") or "").lower()
-            if h_slug and h_slug == new_slug.lower():
-                raise ValueError(
-                    f"当前项目已存在同名活跃工单 {new_slug!r}（status={h['status']}）。"
-                    "请调用 peer_iterate 继续在原隔离区返工、调用 peer_apply 合入/丢弃，或改用新的 task_slug。"
-                )
-
-        if allow_overlap or not touch_files:
-            return
-
-        new_prefixes = [
-            p for p in (self._normalize_rel_prefix(x, primary_root, ws) for x in touch_files) if p
-        ]
-        if not new_prefixes:
-            return
-
-        for h in active_heads:
-            h_slug = h.get("task_slug") or h["id"]
-            if stack_on_slug and h_slug.lower() == stack_on_slug.lower():
-                continue
-            other_spec = h.get("spec") or {}
-            other_snap = h.get("snapshot") or {}
-            other_raw = [
-                *(other_spec.get("touch_files") or []),
-                *(other_snap.get("changed_files") or []),
+        def check(pending: list[dict]) -> None:
+            active = [
+                row for row in pending
+                if self.ledger.workspace_in_group(row["workspace"], ws, linked_workspaces=linked)
             ]
-            other_prefixes = [
-                p for p in (self._normalize_rel_prefix(str(x), primary_root, ws) for x in other_raw) if p
-            ]
-            overlaps: list[str] = []
-            for np in new_prefixes:
-                for op in other_prefixes:
-                    if self._prefixes_overlap(np, op):
-                        overlaps.append(f"{np} <-> {op}")
-            if overlaps:
-                raise ValueError(
-                    f"派单前冲突雷达拦截：在途活跃工单 {h_slug!r} 正在修改重叠路径（{', '.join(overlaps[:5])}）。"
-                    f"建议先合入 {h_slug!r}、改传 stack_on={h_slug!r} 在其隔离区之上堆叠施工，或显式传 allow_overlap=True 强制并行。"
-                )
+            active.extend(self.ledger.list_delegation_heads(
+                ws, linked_workspaces=linked, include_closed=False, limit=None, summary_only=True,
+            ))
+            for head in active:
+                other = head.get("task_slug") or head.get("id", "")
+                if other.casefold() == new_slug.casefold():
+                    raise ValueError(f"当前项目已有同名活跃工单 {new_slug!r}。请在原单返工或使用其他名字。")
+                if allow_overlap or not proposed or (stack_id and stack_id == head.get("id")):
+                    continue
+                if head.get("project_key") != str(primary_root):
+                    continue  # 已关联的另一项目可能有同名文件。
+                workspace = Path(head["workspace"])
+                paths = (head.get("spec") or {}).get("touch_files") or []
+                patterns = [normalize_scope_pattern(x, primary_root, workspace) for x in paths]
+                # 快照中的路径已经相对于项目根，不能再拼一次工单所在的子目录。
+                patterns.extend((head.get("snapshot") or {}).get("changed_files") or [])
+                for new in proposed:
+                    for old in patterns:
+                        if patterns_overlap(new, old):
+                            raise ValueError(
+                                f"与工单 {other!r} 的路径重叠（{new} 和 {old}）。请先处理原工单，"
+                                "或在明确要同时修改时指定 allow_overlap。"
+                            )
+
+        return reserve_work(self.paths.runs_dir, request, check, check_only=background)
 
     @_sandbox_operation
     def peer_delegate(
@@ -2332,6 +2297,7 @@ class BridgeService:
 
         # 派单前同名工单与文件重叠冲突雷达校验
         stack_sandbox_path: Path | None = None
+        stack_id = ""
         if stack_on and stack_on.strip():
             stack_head = self.ledger.resolve_delegation_head(ws, stack_on.strip(), linked_workspaces=linked, target_state="active")
             if stack_head["status"] != "ready" or (stack_head.get("verify_report") or {}).get("passed") is not True:
@@ -2340,16 +2306,12 @@ class BridgeService:
             if not st_wt or not Path(st_wt).is_dir():
                 raise ValueError(f"stack_on 指定的在途工单 {stack_on!r} 隔离区目录不存在：{st_wt}")
             stack_sandbox_path = Path(st_wt).resolve()
+            stack_id = stack_head["id"]
 
-        self._check_parallel_overlap(
-            ws,
-            linked,
-            primary_root=primary_root,
-            new_slug=slug,
-            touch_files=clean_touch,
-            stack_on_slug=stack_on.strip(),
-            allow_overlap=allow_overlap,
-        )
+        _resources.enter_context(self._reserve_dispatch(
+            ws, linked, primary_root=primary_root, new_slug=slug, touch_files=clean_touch,
+            forbidden_files=clean_forbid, stack_id=stack_id, allow_overlap=allow_overlap, background=background,
+        ))
 
         if background:
             return self._dispatch_async(
@@ -2373,7 +2335,7 @@ class BridgeService:
                     "focus_files": focus_files,
                     "output_mode": norm_mode,
                     "auto_fix_rounds": max_auto,
-                    "stack_on": stack_on,
+                    "stack_on": stack_id,
                     "allow_overlap": allow_overlap,
                     "include_dirty": include_dirty,
                     "background": False,
@@ -2396,7 +2358,7 @@ class BridgeService:
                     focus_files=focus_files,
                     output_mode=norm_mode,
                     auto_fix_rounds=max_auto,
-                    stack_on=stack_on,
+                    stack_on=stack_id,
                     allow_overlap=allow_overlap,
                     include_dirty=include_dirty,
                     background=False,
@@ -2427,7 +2389,8 @@ class BridgeService:
                 home=self.paths.home,
             )
         sb_root = Path(sb_meta["sandbox_root"]).resolve()
-        _resources.callback(remove_isolated_sandbox, ws, sb_root)
+        provisional = _resources.enter_context(ExitStack())
+        provisional.callback(remove_isolated_sandbox, ws, sb_root)
 
         # 组装 5+3 高信噪比《施工契约》
         disk = collect_disk_truth(ws, extra_read_paths=(*linked, *extras), max_diff_chars=3600)
@@ -2464,6 +2427,7 @@ class BridgeService:
             "output_mode": norm_mode,
             "auto_fix_rounds": max_auto,
             "stack_on": stack_on.strip(),
+            "stack_exchange_id": stack_id,
         }
 
         spec_blocks: list[str] = [f"1. 【本次施工目标 (Goal)】\n{safe_goal}"]
@@ -2591,7 +2555,7 @@ class BridgeService:
             auto_fix_used=bounces_used,
         )
 
-        _resources.pop_all()
+        provisional.pop_all()
         rem_budget = max(0, max_auto - bounces_used)
         supervisor_guide = (
             f"硬门禁已通过（自动打回修补 {bounces_used} 轮，剩余自动返工额度 {rem_budget} 轮）。"
@@ -2703,7 +2667,7 @@ class BridgeService:
                 method_kwargs={
                     "workspace": str(ws),
                     "feedback": feedback,
-                    "task_slug": slug,
+                    "task_slug": parent["id"],
                     "verify_cmds": verify_cmds,
                     "verbatim_locks": verbatim_locks,
                     "auto_fix_rounds": auto_fix_rounds,
@@ -2716,7 +2680,7 @@ class BridgeService:
                 fn=lambda: self.peer_iterate(
                     ws,
                     feedback,
-                    task_slug=slug,
+                    task_slug=parent["id"],
                     verify_cmds=verify_cmds,
                     verbatim_locks=verbatim_locks,
                     auto_fix_rounds=auto_fix_rounds,
@@ -3047,13 +3011,10 @@ class BridgeService:
         clean_forbid = [str(x).strip() for x in (forbidden_files or []) if str(x).strip()]
         clean_cmds = [str(x).strip() for x in (verify_cmds or []) if str(x).strip()]
 
-        self._check_parallel_overlap(
-            ws,
-            linked,
-            primary_root=primary_root,
-            new_slug=slug,
-            touch_files=clean_front,
-        )
+        _resources.enter_context(self._reserve_dispatch(
+            ws, linked, primary_root=primary_root, new_slug=slug, touch_files=clean_front,
+            forbidden_files=clean_forbid, background=background,
+        ))
 
         if background:
             return self._dispatch_async(
@@ -3109,7 +3070,8 @@ class BridgeService:
         sb_dest = self.paths.worktrees_dir / sb_name
         sb_meta = create_isolated_sandbox(ws, sb_dest, include_dirty=include_dirty, home=self.paths.home)
         sb_root = Path(sb_meta["sandbox_root"]).resolve()
-        _resources.callback(remove_isolated_sandbox, ws, sb_root)
+        provisional = _resources.enter_context(ExitStack())
+        provisional.callback(remove_isolated_sandbox, ws, sb_root)
         exec_cwd = Path(sb_meta["exec_cwd"]).resolve()
         shots_dir = Path(sb_meta["tmp_dir"]).resolve() / "shots"
 
@@ -3432,7 +3394,7 @@ class BridgeService:
             auto_fix_used=bounces_used,
         )
 
-        _resources.pop_all()
+        provisional.pop_all()
         # 紧凑轻量返回报文（不向宿主塞大段 DOM/日志，保护上下文窗口）
         payload = {
             "exchange_id": ex["id"],
