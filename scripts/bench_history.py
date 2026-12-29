@@ -16,6 +16,7 @@ import tempfile
 import time
 import tracemalloc
 from types import ModuleType
+from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -79,7 +80,7 @@ def seed(ledger, workspace: Path, *, closed: int, rounds: int, response_kib: int
     return exchange_id(rounds + closed + 1), pages * page_size
 
 
-def measure(query, repeats):
+def measure(query, repeats, ledger):
     # 一次预热，随后计时。Python 分配峰值另测一次，避免追踪开销影响耗时。
     def invoke():
         try:
@@ -100,7 +101,11 @@ def measure(query, repeats):
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    return {"result": result, "median_ms": round(statistics.median(samples), 3), "python_peak_kib": round(peak / 1024, 1)}
+    # 在计时和内存追踪之外单独统计完整记录解码次数。此处度量工作量，与耗时分开。
+    with patch.object(ledger, "_row_to_dict", wraps=ledger._row_to_dict) as decode:
+        invoke()
+    return {"result": result, "median_ms": round(statistics.median(samples), 3),
+            "python_peak_kib": round(peak / 1024, 1), "full_rows_decoded": decode.call_count}
 
 
 def run(ledger_type, root, *, closed, rounds, response_kib, repeats):
@@ -115,13 +120,13 @@ def run(ledger_type, root, *, closed, rounds, response_kib, repeats):
 
     return {
         "sqlite_bytes": sqlite_bytes,
-        "recent_chain_by_first_round_id": measure(lambda: resolve(recent_start), repeats),
-        "old_chain_by_first_round_id": measure(lambda: resolve(exchange_id(1)), repeats),
-        "old_chain_by_slug": measure(lambda: resolve("early"), repeats),
-        "latest_with_two_active": measure(lambda: resolve("latest"), repeats),
+        "recent_chain_by_first_round_id": measure(lambda: resolve(recent_start), repeats, ledger),
+        "old_chain_by_first_round_id": measure(lambda: resolve(exchange_id(1)), repeats, ledger),
+        "old_chain_by_slug": measure(lambda: resolve("early"), repeats, ledger),
+        "latest_with_two_active": measure(lambda: resolve("latest"), repeats, ledger),
         "list_active": measure(lambda: [
             row["id"] for row in ledger.list_delegation_heads(workspace)
-        ], repeats),
+        ], repeats, ledger),
     }
 
 
