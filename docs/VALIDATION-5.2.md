@@ -2,21 +2,48 @@
 
 本地验收日期为 2026 年 12 月 29 日。基线为 [main 的 f3a58de](https://github.com/dinggegu-dot/threadline/commit/f3a58deb2e0e1fcfe41f0c4209ad640985408ada)，对应 [Issue #73](https://github.com/dinggegu-dot/threadline/issues/73)。使用 Darwin arm64、系统 Python 3.9.6、SQLite 3.51.0。以下均为临时项目、合成资料和本地助手替身。保留了真实 Git、文件系统、SQLite、进程通信及 macOS 隔离。
 
+## PR #74 合入前复审
+
+送审提交 `ad47089` 在系统 Python 上已通过当时全部 200 项测试。复审从用户会遇到的失败场景重新构造样本，并由未编写对应模块的复核者检查文件、进程和账本。下表是加入 91 项回归后的干净检出 `1aec3d9`。每版都通过四项 `doctor`。运行时间仅用于复现，测试集合和并行负载均有变化。
+
+| 解释器 | 完整离线回归 | 耗时 |
+|---|---:|---:|
+| Python 3.9.6 | 291/291 | 74.885 秒 |
+| Python 3.11.16 | 291/291 | 71.741 秒 |
+| Python 3.12.14 | 291/291 | 67.026 秒 |
+
+| 复审时发现的情形 | 修复后核对的结果 |
+|---|---|
+| 带未提交内容派单，丢弃后原仓仍有 3 个新增 Git 对象 | 同一合成样本中，隔离端再提交并建分支，原仓文件、索引、对象和引用的字节、修改时间及 inode 全程不变。[Git 隔离](../tests/test_git_isolation.py) |
+| 修改后改回原文，只读预览刷新索引 | 用 8 个不同的修改时间重复检查，原先 8 次均刷新，修复后 8 次均无写入。另核对含制表符、换行、二进制、权限变化与 CRLF 的文件。[Git 差异](../tests/test_git_truth.py) |
+| 选择不带入未提交改动，三种派单入口仍在自动摘录里带入草稿 | 本地替身核对 `delegate`、`elevate` 和 `try-worktree` 的实际输入，能看到指定的提交内容，找不到合成草稿。未跟踪的仓内附件被拒绝。[版本选择](../tests/test_git_isolation.py) |
+| 跨窗口返工改变了文件范围，强制合入时漏掉依赖复验 | 从同仓的另一目录返工仍执行原约定。独立检查旧记录、明确禁改、自动协作的字面路径与并发占用。让实际隔离命令失败，再恢复依赖后合入和撤回。[范围](../tests/test_workspace_contract.py) · [协作](../tests/test_elevate_contract.py) · [复验](../tests/test_review.py) |
+| 完成时间与派单顺序不一致，默认撤回可能选错对象 | 多个候选要求明确 ID。实际 stdio 撤回 100 个修改并移除 100 个新增文件，16,687 字节回执保留两组总数，逐组显示数与省略数之和等于总数，下一次心跳正常。[撤回选择](../tests/test_undo_selection.py) · [回执](../tests/test_tool_output.py) |
+| 原目录丢失、被换成新目录或仅在结单过程中改名 | 丢失时可明确关闭记录和复用名字。另开进程用 CLI 查看、MCP 丢弃，主目录和移走的内容不变。同路径新目录被保留，含模拟 5.1 缺少目录身份的记录。[生命周期](../tests/test_sandbox_lifecycle.py) |
+| 编辑器在最后一次检查之后保存，或写入和状态回执之间中断 | 注入原地写、同名换文件、父目录更名与 SQLite 拒写。在真实子进程中分别于提交前后退出。核对备份、恢复标记、后续手改、再启动及跨项目清理。[并发保存](../tests/test_publish_race.py) · [进程中断](../tests/test_recovery.py) |
+| 后台启动确认丢失，或结果已入账但完成回执丢失 | 核对启动超时、工作进程认领、授权、结果恢复与查询幂等。另用旧格式和损坏的 JSON 核对关键词检索。[任务恢复](../tests/test_job_recovery.py) · [历史值](../tests/test_history_values.py) |
+| 解释器路径不可用、安装时更换 HOME、原件带有不可保留的元数据 | 切换解释器和配置位置，注入提交中断及并发编辑，核对原件和恢复点。临时 HOME 中按四种配置实际启动，各拿到 16 个工具、工单列表和心跳，重复安装无写入。[安装](../tests/test_install_plan.py) · [启动](../tests/test_host_startup.py) |
+
+升级场景另计。在 3.9.6 和 3.12.14 上分别运行[升级检查](../scripts/check_upgrade.py)，由 5.1 真实源码在临时 HOME 用替身创建普通目录、Git 两种在途工单。当前 stdio 与 CLI 给出相同的预览确认值，CLI 合入、MCP 撤回、清理及 SQLite 完整性检查通过。另在同一临时库交替运行 5.1、5.2、5.1、5.2 的读写，四次完整性检查均为 `ok`。
+
 ## 怎样复验
 
-在 macOS 普通终端从源码根目录运行，先确认本地存在且信任用于对照的旧提交。历史基准会执行指定提交的 `ledger.py`，其余模块使用当前工作树。单测与演练不连接真实模型。
+在 macOS 普通终端从源码根目录运行，先确认本地存在且信任用于对照的旧提交。升级检查会执行指定提交中的源码与测试替身，历史基准会执行其中的 `ledger.py`。从 ZIP 解压的源码可运行前四条，不包含历史提交。单测与演练不连接真实模型。
 
 ```bash
 python3 -B -m threadline doctor
 python3 -B -m threadline demo
 python3 -B -m threadline demo --conflict
 python3 -B scripts/check.py
+python3 -B scripts/check_upgrade.py --baseline-ref f3a58de
 python3 -B scripts/check_repository.py --since f3a58de
 git diff --check f3a58de HEAD
 python3 -B scripts/bench_history.py --baseline-ref f3a58de
 python3 -B scripts/bench_search.py --baseline-ref f3a58de
 python3 -B scripts/bench_clone.py
 ```
+
+## 早期送审记录与负载对照
 
 5.1 原始全量回归 71 项通过。5.2 在提交 `acc0b9b` 的干净副本上，用 Python 3.9.6、3.11.16、3.12.14 分别通过 200 项全量离线回归。三次运行耗时分别为 38.810、34.914、34.742 秒。已处在外层沙箱时，系统可能拒绝再次启用 Seatbelt。实测受限环境下 `doctor` 返回非零并指明隔离受阻，普通终端 4 项检查全部通过。测试没有通过放宽隔离来绕过此限制。
 

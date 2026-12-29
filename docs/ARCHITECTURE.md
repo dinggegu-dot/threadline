@@ -27,11 +27,13 @@ flowchart LR
 |---|---|---|
 | 公开参数、提示和返回大小 | [tools.py](../threadline/tools.py)、[mcp_server.py](../threadline/mcp_server.py)、[cli.py](../threadline/cli.py)、[tool_output.py](../threadline/tool_output.py) | [真实进程](../tests/test_public_entrypoints.py)、[长回执](../tests/test_tool_output.py) |
 | 对端选择、会话和模型输出格式 | [service.py](../threadline/service.py)、[drivers.py](../threadline/drivers.py)、[readers.py](../threadline/readers.py)、[response_schemas.py](../threadline/response_schemas.py) | [多端替身](../tests/test_universal_mesh.py) |
-| 实际送出的代码与行号 | [git_truth.py](../threadline/git_truth.py)、[ast_slicer.py](../threadline/ast_slicer.py)、[evidence.py](../threadline/evidence.py)、[panel.py](../threadline/panel.py) | [证据核对](../tests/test_evidence.py) |
+| 实际送出的代码与行号 | [edit_context.py](../threadline/edit_context.py)、[ast_slicer.py](../threadline/ast_slicer.py)、[evidence.py](../threadline/evidence.py)、[panel.py](../threadline/panel.py) | [证据核对](../tests/test_evidence.py) |
+| Git 基线与目录归属 | [git_commands.py](../threadline/git_commands.py)、[git_checkout.py](../threadline/git_checkout.py)、[git_truth.py](../threadline/git_truth.py)、[sandbox_state.py](../threadline/sandbox_state.py) | [仓外 Git](../tests/test_git_isolation.py)、[目录变动](../tests/test_sandbox_lifecycle.py) |
 | 历史、在途任务与队列 | [ledger.py](../threadline/ledger.py)、[pending.py](../threadline/pending.py)、[worker.py](../threadline/worker.py) | [历史](../tests/test_delegation_history.py)、[并行](../tests/test_pending.py)、[终态](../tests/test_outcomes.py) |
 | 数据库升级与关键词检索 | [ledger_schema.py](../threadline/ledger_schema.py)、[history_match.py](../threadline/history_match.py)、[readers.py](../threadline/readers.py) | [多宿主启动](../tests/test_ledger_open.py)、[字面检索](../tests/test_history_search.py) |
 | 隔离、允许范围与验收 | [sandbox.py](../threadline/sandbox.py)、[file_clone.py](../threadline/file_clone.py)、[scope.py](../threadline/scope.py)、[supervision.py](../threadline/supervision.py) | [复制](../tests/test_file_clone.py)、[范围](../tests/test_scope.py)、[派单](../tests/test_v5_supervised_delegation.py) |
-| 预览、写回与撤回 | [merge_plan.py](../threadline/merge_plan.py)、[review_view.py](../threadline/review_view.py)、[file_transaction.py](../threadline/file_transaction.py)、[file_metadata.py](../threadline/file_metadata.py) | [预览和故障注入](../tests/test_review.py)、[存储](../tests/test_storage_bounds.py) |
+| 审阅与写入计划 | [handoff_review.py](../threadline/handoff_review.py)、[review_view.py](../threadline/review_view.py)、[merge_plan.py](../threadline/merge_plan.py) | [预览](../tests/test_review.py)、[失败提示](../tests/test_review_diagnostics.py) |
+| 写回、撤回和恢复 | [file_transaction.py](../threadline/file_transaction.py)、[atomic_publish.py](../threadline/atomic_publish.py)、[file_metadata.py](../threadline/file_metadata.py)、[recovery.py](../threadline/recovery.py) | [并发保存](../tests/test_publish_race.py)、[进程退出](../tests/test_recovery.py)、[存储](../tests/test_storage_bounds.py) |
 | 宿主安装 | [安装入口](../scripts/install_local_mcp.py)、[TOML](../scripts/install_toml.py)、[文件操作](../scripts/install_files.py)、[启动入口](../scripts/serve_mcp.py) | [临时 HOME](../tests/test_install_plan.py)、[四端启动](../tests/test_host_startup.py) |
 
 ## 工单与进程
@@ -48,15 +50,28 @@ flowchart LR
 
 返工、预览、合入和丢弃锁定对应的隔离目录。只在最终写回、撤回或回收备份时锁定备份目录。外部编辑器和其他版本的进程不受这些协作锁约束。
 
+后台执行先登记任务，再由工作进程认领。主交流与任务的 `result_exchange_id` 在一次 SQLite 事务内保存。查询先核对项目归属，再处理启动超时或丢失的完成回执。收到延迟的启动确认不能把终态改回运行中。见[任务恢复](../tests/test_job_recovery.py)与[终态回执](../tests/test_job_outcomes.py)。
+
+## Git 隔离的读写边界
+
+新工单在仓外初始化独立的 Git 管理目录。索引、引用、工作树、未提交内容的临时基线和后续对象都写在副本内。原仓的现有对象通过 Git 的 [objects/info/alternates](https://git-scm.com/docs/gitrepository-layout) 读取。私有仓库不配置推送远端。仅复制检出所需的少量设置、排除规则与属性。清理旧关联工作树时仍需解除原仓中的登记。
+
+这个选择避免了复制整个对象库，也使副本依赖原仓。若原仓移动或[清理了已失去引用的对象](https://git-scm.com/docs/git-clone)，请保留副本和后续手改，恢复原仓可读性后再预览。仅从隔离目录复制一份 `.git` 不能得到完整备份。
+
+Git 命令使用校验过的工作目录，清除父进程遗留的 Git 位置变量。读取差异禁用外部差异命令、文本转换及索引自动刷新。按 NUL 分隔的 `--numstat` 读取路径，避免把只改时间戳的文件作为交付。派单时记录确实从 LF 检出为 CRLF 的路径。预览按检出字节和原件指纹复核，遇到无法还原的自定义转换会停止。上述行为不能替代对本机 Git 配置、过滤器或验收命令的信任判断。
+
+文件范围始终相对最初的工作目录。macOS 上按目标卷的大小写规则补查禁改路径、敏感目录和并发范围。授权列表仍按原路径匹配。协作端实际修改的路径按字面值保留，文件名中的通配字符不会变成新的授权。
+
 ## 预览与写回的共同步骤
 
 1. 核对项目、工单和隔离元数据。拒绝未通过验收、内容已变化或无法读出基线的工单。
 2. 比较派单时的原件、现在的主目录与隔离结果。Git 工作树用基线提交，普通目录用仓外原件副本。两边改过同一文件时，在临时目录调用 `git merge-file`。不能无冲突合并时停止。
 3. 生成 `MergePlan`。`targets` 是本次可写回的文件。`overlay` 还可包含只为复验而暂时同步的主目录变化。预览从当前原件和计划写入的字节生成脱敏差异，不运行项目命令。
 4. 用户确认后重新计算。`review_token` 绑定工单轮次、隔离变更指纹、扫描到的主目录内容与权限、验收命令和计划结果。带确认值合入时重跑已配置的命令，复验结束后还原临时同步，再核对文件状态。
-5. 对所有目标先备份，逐个在同目录准备临时文件并原子替换。更新账本失败会按逆序补偿，撤回也使用同一逻辑。补偿遇到新改动时停止并保留原件。结单后的清理故障单独报告。
+5. 确认目标卷支持原子交换和排他移动。备份目标并记录恢复标记，在同目录暂存，检查所有者、权限和继承元数据，再替换或移开原件。核对实际移出的文件和新文件，遇到并发保存就尝试恢复，无法判断时保留双方。
+6. 文件写完后提交账本。如回执中断，另开连接核对状态和备份路径。确认未提交才逆序补偿，确认已提交就完成清理，无法确定时保留恢复标记。撤回前的当前版本另存于包内。清理失败单独报告，避免重复执行。具体步骤见[中断处理](WORKFLOWS.md)。
 
-**限制**　文件系统与 SQLite 没有跨资源的原子提交。突然断电、强制结束进程、外部程序在最后一次核对与替换之间写入，都可能需要人工核对。不能把短期撤回包作为长期版本库。
+**限制**　文件系统与 SQLite 没有跨资源的原子提交。程序强制退出时可能留下同目录暂存项。掉电、其他进程持有旧文件描述符并在校验后继续写入、未受管理的外部副作用都可能需要人工核对。短期撤回包不能代替长期版本库。
 
 ## 运行边界
 

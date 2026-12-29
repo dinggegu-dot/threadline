@@ -18,7 +18,7 @@
 
 ## 发生异常时
 
-停止重复合入，保留现有原件、隔离区和备份。出现 `cleanup_warnings` 时先确认文件是否已经写回。需要人工恢复时先备份操作后新增的数据，再逐个核对备份清单。突然断电和非协作写入不能保证自动恢复。详见[架构边界](docs/ARCHITECTURE.md)。
+停止重复合入，保留现有原件、隔离区和备份。出现 `cleanup_warnings` 时先确认文件是否已经写回。出现 `recovery_required` 时，先备份操作后新增的数据，再逐个核对备份清单。突然断电和非协作写入不能保证自动恢复。详见[工单恢复](docs/WORKFLOWS.md)、[安装恢复](docs/INSTALL.md)和[架构边界](docs/ARCHITECTURE.md)。
 
 ## Reporting privately
 

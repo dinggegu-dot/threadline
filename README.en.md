@@ -37,7 +37,11 @@ To accept the plan, rerun the command without `--dry-run` and restart the host. 
 1. Ask the host to use `peer_delegate` with a narrow `touch_files` scope and trusted `verify_cmds`. Give the task a name such as `fix-total`. The assistant edits the copy.
 2. Use `peer_apply(action="list")` to find the ID. Use `peer_apply(action="preview", task_slug=ID)` to inspect the changes against the current files. Preview runs no project commands. Check conflicts, permission changes and `diff_incomplete`.
 3. Request another round with `peer_iterate` or, **after approval**, call `peer_apply(action="apply", task_slug=ID, review_token=TOKEN)` using the ID and token from that preview. Changes to the tracked state invalidate the token. Configured verification commands run again.
-4. Use `peer_apply(action="undo", task_slug=ID)` to undo a recent apply, or `discard` to close an unapplied task. Cleanup retains up to three undo bundles per project for up to 24 hours. Use Git for durable history.
+4. Use `peer_apply(action="undo", task_slug=ID)` to undo a recent apply, or `discard` to close an unapplied task. Specify the ID when several tasks can be undone. Normal cleanup retains up to three undo bundles per project for up to 24 hours. Use Git for durable history.
+
+New Git tasks write their index, refs and new objects outside your repository. Use `include_dirty=false` or `--no-dirty` to base source excerpts, repository rules and in-project attachments on the committed version. This setting still allows explicitly supplied external material, project pins and mounted dependencies. If verification would require excluded edits, inspect `unverified_files` before dispatching again.
+
+If you see `recovery_required`, pause other writers. Preserve the directory in `recovery_path`, the isolated copy and any later edits. Check the manifest, files and task status before retrying. Cleanup skips protected recovery bundles. See the [recovery guide](docs/WORKFLOWS.md) for details.
 
 The terminal review view is read-only. Replace the path and task name below with your own. The CLI currently uses Chinese for human-readable output.
 

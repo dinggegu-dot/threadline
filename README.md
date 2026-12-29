@@ -72,7 +72,8 @@ python3 -B -m threadline review fix-total --workspace /path/to/project
 ### 数据与恢复边界
 
 - 真实模型调用可能把任务、上下文、附件或助手读取的内容发给对应供应商。先确认项目允许共享。脱敏只能处理已知格式。[数据处理和问题报告](SECURITY.md)
-- 本机账本、隔离区、临时日志及撤回包默认放在 `~/.local/share/threadline/`。合入后默认删除副本。清理时每个项目最多保留最近 3 份且不超过 24 小时的撤回包。长期历史请用 Git 保存。
+- Git 新工单把索引、引用和新增对象放在仓外。需要排除未提交的本地编辑时，派单加 `include_dirty=false`，或在 CLI 使用 `--no-dirty`。[查看隔离范围](docs/WORKFLOWS.md)
+- 本机账本、隔离区、临时日志及撤回包默认放在 `~/.local/share/threadline/`。合入后默认删除副本。正常清理时每个项目最多保留最近 3 份且不超过 24 小时的撤回包。看到 `recovery_required` 时先保留现场，[核对恢复包](docs/WORKFLOWS.md)。长期历史请用 Git 保存。
 - 预览只展示有限的文本差异。二进制、大文件、脱敏和截断会标为 `diff_incomplete`，需要另行核对。文件逐个原子替换，中途可捕获的错误会尝试补偿。多文件写入中突然断电仍需核对原件和备份。
 - 本版保留 5.1 的无确认值兼容调用。旧 `peer_try_in_worktree` 使用补丁，不支持绑定预览。升级与兼容限制见[使用示例](docs/WORKFLOWS.md)。
 
