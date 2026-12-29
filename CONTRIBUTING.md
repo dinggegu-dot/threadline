@@ -38,7 +38,7 @@ python3 -B scripts/check_repository.py
 python3 -B scripts/check.py
 ```
 
-新增文件先纳入 Git 索引再运行检查器。可用 `python3 -B scripts/check_repository.py --since <基线提交SHA>` 检查分支的中间提交。检查器不扫描未跟踪文件，不能证明所有内容都适合公开。请手工复核差异和附件。
+新增文件先纳入 Git 索引再运行检查器。检查器从每份 Markdown 所在目录解析相对链接，核对常见的标题锚点，不请求外部网址。可用 `python3 -B scripts/check_repository.py --since <基线提交SHA>` 检查分支的中间提交。检查器不扫描未跟踪文件，不能证明所有内容都适合公开。请手工复核差异和附件。
 
 使用临时 HOME、独立账本、合成项目和本地助手替身。不要用真实原始资料、账号、Cookie、会话库、宿主配置或绝对用户路径做夹具。不要把真实模型调用、宿主安装或额外媒体生成设为离线回归前提。`scripts/live_probe.py` 是单独的实机入口，可能调用外部服务，须先确认授权。
 

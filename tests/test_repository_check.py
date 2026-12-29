@@ -123,3 +123,16 @@ class RepositoryCheckTest(unittest.TestCase):
         self.assertNotIn(token, issues[0])
         with self.assertRaises(ValueError):
             check_repository(self.root, since="--all")
+
+    def test_documentation_links_resolve_from_source_in_worktree_and_index(self):
+        self.write("README.en.md", "[quick start](docs/guide/start.md#read-this)\n")
+        self.write("docs/guide/start.md", "# Read this\n[local](#read-this)\n[parent](../../README.md)\n")
+        self.stage("README.en.md", "docs/guide/start.md")
+        self.assertEqual(check_repository(self.root), [])
+        self.write("docs/guide/start.md", "# Read this\n[missing](../sample.md)\n")
+        self.stage("docs/guide/start.md")
+        self.write("docs/guide/start.md", "# Changed\n[valid](../../README.md)\n")
+        issues = check_repository(self.root)
+        self.assertEqual(len(issues), 2)
+        self.assertTrue(any(i.startswith('索引 "docs/guide/start.md":2') for i in issues))
+        self.assertTrue(any(i.startswith('"README.en.md":1') for i in issues))

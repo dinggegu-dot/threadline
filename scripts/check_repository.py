@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""离线核对 Git 跟踪内容、隐私边界和 README 的本地链接。"""
+"""离线核对 Git 跟踪内容、隐私边界和 所有 Markdown 的本地链接。"""
 from __future__ import annotations
 
 import argparse
@@ -173,17 +173,26 @@ def _anchors(data: bytes) -> set[str]:
     return anchors
 
 
-def _readme_issues(files: dict[str, bytes]) -> list[str]:
-    readme = files.get("README.md")
-    if readme is None:
-        return ["README.md 未跟踪或不可读"]
-    try:
-        source = readme.decode("utf-8")
-    except UnicodeDecodeError:
-        return ["README.md 无法按 UTF-8 读取"]
+def _markdown_issues(files: dict[str, bytes]) -> list[str]:
+    issues = [] if "README.md" in files else ["README.md 未跟踪或不可读"]
+    known_anchors: dict[str, set[str]] = {}
+    for path, data in files.items():
+        if not path.lower().endswith((".md", ".markdown")):
+            continue
+        try:
+            source = data.decode("utf-8")
+        except UnicodeDecodeError:
+            issues.append(f"{_display(path)} 无法按 UTF-8 读取")
+            continue
+        issues.extend(_document_links(path, source, files, known_anchors))
+    return issues
 
+
+def _document_links(path: str, source: str, files: dict[str, bytes],
+                    known_anchors: dict[str, set[str]]) -> list[str]:
     issues = []
-    known_anchors = {}
+    base = posixpath.dirname(path)
+    label = _display(path)
     for line_number, line in _markdown_lines(source):
         links = list(_INLINE_LINK.finditer(re.sub(r"(`+).*?\1", "", line)))
         reference = _REFERENCE_LINK.match(line)
@@ -193,11 +202,11 @@ def _readme_issues(files: dict[str, bytes]) -> list[str]:
             try:
                 url = urlsplit(match["angled"] or match["plain"])
             except ValueError:
-                issues.append(f"README.md:{line_number} 链接格式无法解析")
+                issues.append(f"{label}:{line_number} 链接格式无法解析")
                 continue
             if (url.scheme and url.scheme != "file") or (not url.scheme and url.netloc):
                 continue
-            target = posixpath.normpath(unquote(url.path)) if url.path else "README.md"
+            target = posixpath.normpath(posixpath.join(base, unquote(url.path))) if url.path else path
             fragment = unquote(url.fragment)
             valid = not url.scheme and (target in files or (
                 not fragment and (target == "." or any(path.startswith(target + "/") for path in files))
@@ -210,7 +219,7 @@ def _readme_issues(files: dict[str, bytes]) -> list[str]:
                         known_anchors[target] = set()
                 valid = fragment in known_anchors[target]
             if not valid:
-                issues.append(f"README.md:{line_number} 相对链接目标未跟踪或锚点不存在")
+                issues.append(f"{label}:{line_number} 相对链接目标未跟踪或锚点不存在")
     return issues
 
 
@@ -277,9 +286,9 @@ def check_repository(root: Path, *, since: str | None = None) -> list[str]:
             if data != current:
                 inspect(path, current, "工作区")
 
-    issues.extend(_readme_issues(worktree_files))
+    issues.extend(_markdown_issues(worktree_files))
     if worktree_files != index_files:
-        issues.extend(f"索引 {issue}" for issue in _readme_issues(index_files))
+        issues.extend(f"索引 {issue}" for issue in _markdown_issues(index_files))
     if since is not None:
         for path, mode, blob, location in _history(root, since):
             if (path, mode, blob) not in scanned:
@@ -299,7 +308,7 @@ def main() -> int:
     if issues:
         print("\n".join(issues), file=sys.stderr)
         return 1
-    print("仓库隐私与 README 本地链接检查通过")
+    print("仓库隐私与 Markdown 本地链接检查通过")
     return 0
 
 
