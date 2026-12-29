@@ -1,4 +1,4 @@
-"""端到端测试标准 MCP stdio JSON-RPC 2.0 协议握手、12 项通用工具列表、README 安全注解一致性与 v4 新原语。"""
+"""端到端测试标准 MCP stdio JSON-RPC 2.0 协议握手、16 项通用工具列表、README 安全注解一致性与 v4 新原语。"""
 from __future__ import annotations
 
 import json
@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from threadline import __version__
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -104,7 +106,7 @@ class McpProtocolTest(unittest.TestCase):
             by_id = {r["id"]: r for r in replies}
             self.assertEqual(by_id[1]["error"]["code"], -32002)
             self.assertEqual(by_id[2]["result"]["serverInfo"]["name"], "threadline")
-            self.assertEqual(by_id[2]["result"]["serverInfo"]["version"], "5.1.0")
+            self.assertEqual(by_id[2]["result"]["serverInfo"]["version"], __version__)
             self.assertEqual(by_id[3]["result"], {})
             tools_list = by_id[4]["result"]["tools"]
             # 验证 16 项工具 Schema 总序列化字节数严格控制在 15KB 以内（较 v5.0 >21KB 瘦身超过 30%，显著减轻宿主上下文负载）

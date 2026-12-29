@@ -22,9 +22,11 @@ import stat
 import subprocess
 import time
 import tempfile
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
+from . import git_checkout
 from .file_transaction import RecoveryRequired, checked_path, commit_files, file_hash, storage_lock
+from .git_commands import changed_paths, git as _git
 from .config import fast_git_root, is_forbidden_path, redact_secrets
 
 
@@ -38,17 +40,6 @@ _BINARY_SUFFIXES = frozenset({
     ".mp3", ".mp4", ".mov", ".wav", ".woff", ".woff2", ".ttf", ".otf",
     ".sqlite", ".db", ".pyc", ".pyo", ".so", ".dylib", ".dll", ".exe", ".bin", ".class", ".o", ".a",
 })
-
-
-def _git(repo: Path, *args: str, input_bytes: bytes | None = None, check: bool = False, timeout: int = 20) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(repo),
-        input=input_bytes,
-        capture_output=True,
-        check=check,
-        timeout=timeout,
-    )
 
 
 def find_git_root(path: Path) -> Path | None:
@@ -514,7 +505,7 @@ def compute_delta_since_snapshot(
 # Dirty-Aware 隔离 Git Worktree 管理 + 带备份安全合入闭环 + 自动 GC
 # ---------------------------------------------------------------------------
 
-def _snapshot_main_dirty_digest(repo_root: Path) -> str:
+def _snapshot_main_dirty_digest(repo_root: Path, *, home: Path | None = None) -> str:
     """计算主工作区当前脏状态摘要（用于 apply 前检测主目录是否意外漂移）。"""
     st = _git(repo_root, "status", "--porcelain=v2", "--branch", "-z", "-uall")
     diff = _git(repo_root, "diff", "--binary", "HEAD")
@@ -528,7 +519,7 @@ def _snapshot_main_dirty_digest(repo_root: Path) -> str:
     for entry in st.stdout.split(b"\0"):
         if entry.startswith(b"? "):
             path = repo_root / os.fsdecode(entry[2:])
-            if not path.is_symlink() and path.is_file() and not is_forbidden_path(path):
+            if not path.is_symlink() and path.is_file() and not is_forbidden_path(path, home=home):
                 h.update((file_hash(path) or "").encode())
     return h.hexdigest()[:24]
 
@@ -541,23 +532,19 @@ def create_isolated_worktree(
     include_dirty: bool = False,
     home: Path | None = None,
 ) -> tuple[Path, str]:
-    """零拷贝拉出 detach 隔离 Git Worktree；include_dirty=True 时自动镜像主工作区未提交脏改动并建立隔离基线提交。"""
+    """创建独立 Git 工作树。未提交的改动仅在隔离目录内建立基线提交。"""
     repo_root = find_git_root(repo)
     if repo_root is None:
         raise ValueError(f"目录不是有效的 Git 仓库，无法创建隔离 worktree：{repo}")
     if not isinstance(ref, str) or not ref or ref.startswith("-") or not _SAFE_GIT_REF_RE.fullmatch(ref):
         raise ValueError(f"无效的 Git 引用：{ref}")
-    dest_path = dest.expanduser().resolve()
-    if dest_path.exists():
+    dest_path = dest.expanduser().absolute()
+    if dest_path.is_symlink() or dest_path.exists():
         raise ValueError(f"目标隔离 worktree 已存在：{dest_path}")
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    res = _git(repo_root, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(dest_path), ref, timeout=30)
-    if res.returncode != 0:
-        detail = res.stderr.decode("utf-8", errors="replace").strip()[:240]
-        raise RuntimeError(f"创建隔离 worktree 失败：{detail}")
+    dest_path = dest_path.resolve()
+    base_sha = git_checkout.initialize(repo_root, dest_path, ref)
 
     try:
-        base_sha = git_head_sha(dest_path)
         if include_dirty:
             dirty_applied = False
             # 1. 镜像已跟踪文件的未提交差异（含暂存与工作区改动）
@@ -622,8 +609,12 @@ def create_isolated_worktree(
 
 def remove_isolated_worktree(repo: Path, dest: Path) -> None:
     repo_root = find_git_root(repo)
-    if repo_root is None:
+    if repo_root is None or dest.is_symlink():
         return
+    if (dest / ".git").is_dir():
+        git_checkout.remove_private(repo_root, dest.resolve())
+        return
+    # 5.1 与早期 5.2 的在途工单仍需解除主仓内的关联工作树登记。
     try:
         _git(repo_root, "worktree", "remove", "--force", str(dest.resolve()), timeout=20)
     except (OSError, subprocess.SubprocessError):
@@ -675,20 +666,7 @@ def compute_worktree_changeset(
 ) -> dict[str, Any]:
     """计算隔离 worktree 相对 base_sha 的完整变更集、SHA-256 指纹与可读 diff 摘要。"""
     root = worktree.resolve(strict=True)
-    changed: list[str] = []
-
-    diff_names = _git(root, "diff", "--name-status", "-z", "--no-renames", base_sha)
-    if diff_names.returncode != 0:
-        raise RuntimeError("无法相对基线提交计算 worktree 变更集")
-    tokens = diff_names.stdout.split(b"\0")
-    i = 0
-    while i + 1 < len(tokens):
-        status_tok, path_tok = tokens[i], tokens[i + 1]
-        i += 2
-        if status_tok and path_tok:
-            rel = path_tok.decode("utf-8", errors="strict")
-            if rel:
-                changed.append(rel)
+    changed = changed_paths(root, base_sha)
 
     untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", check=True).stdout.split(b"\0")
     for raw in untracked:
@@ -704,6 +682,7 @@ def compute_worktree_changeset(
         raise RuntimeError(f"单次试改文件数超出上限（{len(unique)} > {max_changed_files}）")
 
     files: dict[str, str] = {}
+    file_modes: dict[str, int] = {}
     deleted: list[str] = []
     pairs: list[tuple[str, str]] = []
     for rel in unique:
@@ -728,6 +707,7 @@ def compute_worktree_changeset(
             raise RuntimeError(f"单文件超出体积上限：{rel}")
         sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
         files[rel] = sha
+        file_modes[rel] = stat.S_IMODE(st_mode)
         pairs.append((rel, sha))
 
     digest = hashlib.sha256(
@@ -745,6 +725,7 @@ def compute_worktree_changeset(
         "modified_or_added": sorted(files.keys()),
         "deleted": deleted,
         "file_hashes": files,
+        "file_modes": file_modes,
         "diff_excerpt": safe_patch[:8000] + ("\n...[patch 已截断]..." if len(safe_patch) > 8000 else ""),
     }
 
@@ -757,7 +738,12 @@ def apply_worktree_changeset(
     backups_dir: Path,
     exchange_id: str,
     expected_main_dirty_digest: str = "",
+    expected_worktree_digest: str = "",
+    expected_file_modes: dict[str, int] | None = None,
+    crlf_paths: list[str] | None = None,
+    home: Path | None = None,
     force: bool = False,
+    record_apply: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """安全地将隔离 worktree 中经 SHA-256 校验的变更合入主工作区（自动在仓外生成 0600 回退补丁备份）。"""
     repo_root = find_git_root(repo)
@@ -767,11 +753,24 @@ def apply_worktree_changeset(
 
     # 1. 复算变更集并严格拒绝符号链接/越界路径
     cs = compute_worktree_changeset(wt_root, base_sha=base_sha)
+    if expected_worktree_digest and cs["digest"] != expected_worktree_digest:
+        raise ValueError("隔离试改内容已变化，请重新核对")
+    if expected_file_modes is not None and expected_file_modes != cs["file_modes"]:
+        raise ValueError("隔离试改文件权限已变化，请重新核对")
     if not cs["modified_or_added"] and not cs["deleted"]:
         return {"applied": False, "reason": "worktree 中无任何有效文件变更", "changeset": cs}
 
+    applied_files = cs["modified_or_added"]
+    deleted_files = cs["deleted"]
+    targets = {}
+    for rel in applied_files + deleted_files:
+        dst = checked_path(repo_root, rel)
+        if is_forbidden_path(dst, home=home):
+            raise ValueError(f"敏感路径禁止写入：{rel}")
+        targets[rel] = dst
+
     # 2. 检查主工作区自试改启动后是否发生漂移
-    curr_main_digest = _snapshot_main_dirty_digest(repo_root)
+    curr_main_digest = _snapshot_main_dirty_digest(repo_root, home=home)
     if expected_main_dirty_digest and curr_main_digest != expected_main_dirty_digest and not force:
         raise ValueError(
             "主工作区在创建隔离试改后又发生了新改动（漂移保护已拦截合入）。"
@@ -780,17 +779,14 @@ def apply_worktree_changeset(
 
     # 兼容 v4 的补丁格式，复用逐文件原子替换及失败补偿。
     with storage_lock(backups_dir):
-        if _snapshot_main_dirty_digest(repo_root) != curr_main_digest:
+        if _snapshot_main_dirty_digest(repo_root, home=home) != curr_main_digest:
             raise ValueError("合入期间主工作区已变化")
-        applied_files = cs["modified_or_added"]
-        deleted_files = cs["deleted"]
         expected = {}
         files = {}
-        for rel in applied_files + deleted_files:
-            dst = checked_path(repo_root, rel)
+        for rel, dst in targets.items():
             expected[rel] = file_hash(dst)
-            original = _git(wt_root, "show", f"{base_sha}:{rel}")
-            base_hash = hashlib.sha256(original.stdout).hexdigest() if not original.returncode else None
+            original = git_checkout.original_bytes(wt_root, base_sha, rel, crlf_paths)
+            base_hash = hashlib.sha256(original).hexdigest() if original is not None else None
             if base_hash != expected[rel] and not force:
                 raise ValueError(f"试改基线与工作区不符：{rel}")
             # v4 的 HEAD 补丁不包含未跟踪原件。即使强制合入也不能丢掉这类文件。
@@ -798,25 +794,37 @@ def apply_worktree_changeset(
                 raise ValueError(f"原件不在 v4 补丁可恢复范围内，请改用带逐文件备份的派单：{rel}")
             if rel in applied_files:
                 src = checked_path(wt_root, rel)
-                files[rel] = (src, (dst if dst.exists() else src).stat().st_mode, cs["file_hashes"][rel])
+                # 旧工单只记录内容指纹。新增文件不从未经确认的当前副本取得执行权限。
+                mode = cs["file_modes"][rel] if expected_file_modes is not None else 0o600
+                if expected[rel] is not None:
+                    mode = stat.S_IMODE(dst.stat().st_mode)
+                files[rel] = (src, mode, cs["file_hashes"][rel])
             else:
                 files[rel] = (None, 0, None)
         main_diff = _git(repo_root, "diff", "--binary", "HEAD", check=True).stdout
         scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=backups_dir))
+        backup_file = None
         try:
             with tempfile.NamedTemporaryFile(prefix=f"pre-apply-{exchange_id}-", suffix=".patch",
                                              dir=backups_dir, delete=False) as stream:
                 backup_file = Path(stream.name)
                 stream.write(main_diff)
-            commit_files(repo_root, files, scratch, expected)
+            commit_files(repo_root, files, scratch, expected, after_write=record_apply)
         except RecoveryRequired:
             raise
         except BaseException:
+            if backup_file is not None:
+                backup_file.unlink(missing_ok=True)
             shutil.rmtree(scratch)
             raise
-        shutil.rmtree(scratch)
+        warnings = []
+        try:
+            shutil.rmtree(scratch)
+        except OSError:
+            warnings.append(f"合入已完成，临时回退目录未能删除：{scratch}")
 
     return {
+        **({"cleanup_warnings": warnings} if warnings else {}),
         "applied": True,
         "applied_files": applied_files,
         "deleted_files": deleted_files,

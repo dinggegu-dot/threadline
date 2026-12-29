@@ -8,9 +8,11 @@ from pathlib import Path
 import pwd
 import re
 import stat
+import sys
 import tempfile
 import time
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
+import unicodedata
 
 
 BRIDGE_DEPTH_ENV = "THREADLINE_DEPTH"
@@ -344,24 +346,43 @@ def redact_secrets(text: str) -> tuple[str, int]:
 
 
 _FENCE_TAG_RE = re.compile(r"(?i)</?\s*peer_context_evidence\s*>")
+_ORPHAN_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
 def fence_untrusted_history(text: str) -> str:
     """将历史会话/账本内容脱敏、转义闭合标签并包裹在 <peer_context_evidence> 只读数据围栏内。"""
     safe, _ = redact_secrets(str(text or ""))
-    neutralized = _FENCE_TAG_RE.sub("[ESCAPED_EVIDENCE_TAG]", safe)
+    # 旧消息可能含无法编码的 JSON 孤立代理项。只替换展示用的副本，保留原始记录。
+    clean = _ORPHAN_SURROGATE_RE.sub("\ufffd", safe)
+    neutralized = _FENCE_TAG_RE.sub("[ESCAPED_EVIDENCE_TAG]", clean)
     return f"<peer_context_evidence>\n{neutralized}\n</peer_context_evidence>"
+
+
+def volume_key(root: Path) -> Callable[[str], str]:
+    """只用于禁区和冲突判定。保留原路径进行授权、文件操作与展示。"""
+    if sys.platform != "darwin":
+        return str
+    # Darwin SDK sys/unistd.h 中 _PC_CASE_SENSITIVE 为 11，CPython 未列出符号名。
+    try:
+        case_sensitive = os.pathconf(root, 11) == 1
+    except (OSError, ValueError):
+        case_sensitive = False
+    if case_sensitive:
+        return lambda value: unicodedata.normalize("NFC", value)
+    return lambda value: unicodedata.normalize("NFC", value).casefold()
+
+
+def private_locations(home: Path | None = None) -> tuple[Callable[[str], str], set[str]]:
+    base = (home or owner_home()).resolve()
+    key = volume_key(base)
+    return key, {key(str((base / rel).resolve())) for rel in FORBIDDEN_HOME_SUBPATHS}
 
 
 def is_forbidden_path(path: Path, home: Path | None = None) -> bool:
     """判断路径是否命中敏感凭据/密钥目录禁区。"""
     resolved = path.expanduser().resolve()
-    h = (home or owner_home()).resolve()
-    for rel in FORBIDDEN_HOME_SUBPATHS:
-        bad = (h / rel).resolve()
-        if resolved == bad or bad in resolved.parents:
-            return True
-    return False
+    key, forbidden = private_locations(home)
+    return any(key(str(part)) in forbidden for part in (resolved, *resolved.parents))
 
 
 def validate_workspace(raw: str | Path, *, home: Path | None = None) -> Path:

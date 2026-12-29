@@ -1,0 +1,21 @@
+name: 功能建议 · Feature request
+description: 描述你希望更容易完成的一次操作。Describe a workflow to improve.
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: 你在做什么，哪一步困难 · Where do you get stuck?
+      description: 请用合成项目举例，避免真实会话和用户路径。Use a synthetic example.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 期望的操作与可观察结果 · Expected workflow and result
+      description: 给出一个你能用来判断改进是否生效的例子。
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: 有哪些必须保留的行为 · Compatibility or privacy constraints

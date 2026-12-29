@@ -382,6 +382,7 @@ class UniversalMeshTest(unittest.TestCase):
                 mode="audit",
                 target_runtimes=["codex", "claude", "dsh"],
             )
+            self.assertEqual(panel["status"], "partial")
             self.assertEqual(panel["synthesis"]["succeeded_runtimes"], ["codex", "claude_code"])
             self.assertEqual(len(panel["synthesis"]["failed_runtimes"]), 1)
             self.assertEqual(panel["synthesis"]["failed_runtimes"][0]["runtime"], "deepseek")

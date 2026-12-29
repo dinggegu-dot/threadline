@@ -74,26 +74,29 @@ class StorageBounds(unittest.TestCase):
         self.assertFalse((self.root / "new").exists())
         (self.ws / "sub").unlink()
         os.link(self.ws / "a", self.root / "alias")
-        self.apply()
+        with self.assertRaisesRegex(ValueError, "硬链接"):
+            self.apply()
         self.assertEqual((self.root / "alias").read_bytes(), b"before")
+        self.assertTrue((self.ws / "a").samefile(self.root / "alias"))
 
     def test_mid_apply_and_undo_failure_restore_files_and_clean_temps(self):
         self.prepare()
-        real = os.replace
+        from threadline import atomic_publish
+        real = atomic_publish.exchange
 
-        def fail_b(src, dst):
-            if Path(dst) == self.ws / "b":
+        def fail_b(parent, src, dst):
+            if dst == "b":
                 raise OSError("injected second write failure")
-            real(src, dst)
+            real(parent, src, dst)
 
-        with patch("os.replace", side_effect=fail_b), self.assertRaises(OSError):
+        with patch.object(atomic_publish, "exchange", side_effect=fail_b), self.assertRaises(OSError):
             self.apply()
         self.assertEqual((self.ws / "a").read_bytes(), b"before")
         self.assertEqual(list(self.bak.iterdir()), [])
         (self.box / "empty").mkdir()
         (self.box / "empty/new").write_text("test")
         bundle = Path(self.apply()["undo_bundle_path"])
-        with patch("os.replace", side_effect=fail_b), self.assertRaises(OSError):
+        with patch.object(atomic_publish, "exchange", side_effect=fail_b), self.assertRaises(OSError):
             sb.undo_applied_bundle(self.ws, bundle)
         self.assertEqual((self.ws / "a").read_bytes(), b"after")
         self.assertFalse(list(self.ws.rglob(".tl-*")))

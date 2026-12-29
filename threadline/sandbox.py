@@ -7,7 +7,6 @@ from __future__ import annotations
 import difflib
 from functools import wraps
 import selectors
-import fnmatch
 import hashlib
 import json
 import os
@@ -19,13 +18,19 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
+from . import git_checkout, recovery
+from .sandbox_state import identity as sandbox_identity, seal_path as _seal_path
+from .scope import normalize_scope_pattern as _normalize_scope_pattern, path_matches_pattern as _path_matches_pattern
+from .file_clone import copy_entry_cow as _copy_entry_cow
 from .file_transaction import (RecoveryRequired, checked_path, commit_files, file_hash,
                                remove_empty_dirs, storage_lock)
 from .config import (FORBIDDEN_HOME_SUBPATHS, atomic_write_private_json, is_forbidden_path,
-                     owner_home, redact_secrets)
-from .git_truth import _git, create_isolated_worktree, find_git_root, remove_isolated_worktree
+                     owner_home, private_locations, redact_secrets, validate_workspace, volume_key)
+from .merge_plan import MergePlan, build_plan, prepared_sources, verification_overlay
+from .git_commands import changed_paths, git as _git
+from .git_truth import create_isolated_worktree, find_git_root, remove_isolated_worktree
 
 
 SANDBOX_META_FILENAME = ".threadline-sandbox.json"
@@ -36,7 +41,6 @@ SANDBOX_INTERNAL_NAMES = frozenset({
     ".threadline-baseline",
 })
 _SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
-_CP_BIN = Path("/bin/cp")
 
 _HYDRATABLE_DIR_PATTERNS = (".venv*", "venv", "node_modules")
 _STAGING_SKIP_NAMES = frozenset({
@@ -108,15 +112,15 @@ def _capture_flat_tree_hashes(
     ignore_rels: set[str] | None = None,
     home: Path | None = None,
     max_file_bytes: int = 32 * 1024 * 1024,
+    modes: dict[str, int] | None = None,
 ) -> dict[str, str]:
     """扫描普通目录内全部常规文件的相对路径 -> SHA-256（供非 Git 隔离区与主目录逐文件基线比对）。"""
     ignored = set(ignore_rels or ())
     out: dict[str, str] = {}
     root_res = root.resolve()
     # 不跟随目录软链，禁区只需每次扫描解析一次，避免对每个文件重复解析全部主目录规则。
-    base = (home or owner_home()).resolve()
-    forbidden = {(base / rel).resolve() for rel in FORBIDDEN_HOME_SUBPATHS}
-    if root_res in forbidden or forbidden.intersection(root_res.parents):
+    key, forbidden = private_locations(home)
+    if any(key(str(part)) in forbidden for part in (root_res, *root_res.parents)):
         raise ValueError("禁止扫描敏感目录")
 
     def fail(error):
@@ -130,7 +134,7 @@ def _capture_flat_tree_hashes(
             if d in _STAGING_SKIP_NAMES or d.startswith(".venv") or d in SANDBOX_INTERNAL_NAMES:
                 continue
             d_rel = f"{rel_dir}/{d}" if rel_dir else d
-            if d_rel in ignored or (cur / d) in forbidden or (cur / d).is_symlink():
+            if d_rel in ignored or key(str(cur / d)) in forbidden or (cur / d).is_symlink():
                 continue
             pruned.append(d)
         dirnames[:] = pruned
@@ -143,34 +147,31 @@ def _capture_flat_tree_hashes(
                 continue
             fp = cur / fname
             try:
-                if fp.is_symlink() or fp in forbidden:
+                if fp.is_symlink() or key(str(fp)) in forbidden:
                     continue
                 st = fp.lstat()
                 if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
                     continue
                 out[f_rel] = _sha256_file(fp)
+                if modes is not None:
+                    modes[f_rel] = st.st_mode & 0o777
             except FileNotFoundError:
                 continue
     return out
 
 
-def _copy_entry_cow(src: Path, dst: Path) -> None:
-    """优先使用 macOS APFS `cp -c` 零拷贝克隆单文件，失败或非 APFS 文件系统时回退 shutil.copy2。"""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "darwin" and _CP_BIN.is_file():
-        res = subprocess.run(
-            [str(_CP_BIN), "-p", "-c", str(src), str(dst)],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        if res.returncode == 0 and dst.is_file():
-            return
-    shutil.copy2(src, dst)
-
-
-def _seal_path(root: Path) -> Path:
-    return root.with_name("." + root.name + ".seal")
+def original_workspace(meta: dict[str, Any], home: Path) -> Path:
+    """验收范围始终相对派单目录。若原路径已被重定向，不可跟随到另一份文件。"""
+    primary = Path(meta["primary_root"])
+    workspace = Path(meta["workspace"])
+    try:
+        actual = validate_workspace(workspace, home=home)
+        if (actual == workspace == primary / meta["rel_sub"]
+                and (find_git_root(actual) or actual) == primary):
+            return workspace
+    except (ValueError, OSError, RuntimeError):
+        pass
+    raise ValueError("原始工作目录已移动、被重定向或不再属于同一项目，请核对后重新派单。")
 
 
 def load_sandbox_metadata(sandbox_path: Path) -> dict[str, Any] | None:
@@ -189,6 +190,8 @@ def load_sandbox_metadata(sandbox_path: Path) -> dict[str, Any] | None:
     data = json.loads(raw)
     if str(root) != data["sandbox_root"]:
         raise ValueError("隔离沙箱与元数据路径不符")
+    if data["rel_sub"]:
+        checked_path(root, data["rel_sub"])
     for name in SANDBOX_INTERNAL_NAMES:
         checked_path(root, name)
     for link in data["hydrated_links"]:
@@ -244,7 +247,8 @@ def create_isolated_sandbox(
 
     git_root = find_git_root(ws_resolved)
     base_sha = ""
-    initial_hashes = _capture_flat_tree_hashes(git_root or ws_resolved, home=home)
+    initial_modes: dict[str, int] = {}
+    initial_hashes = _capture_flat_tree_hashes(git_root or ws_resolved, home=home, modes=initial_modes)
     if git_root is not None:
         kind = "git_worktree"
         primary_root = git_root.resolve()
@@ -256,8 +260,10 @@ def create_isolated_sandbox(
             home=home,
         )
         sandbox_root = wt_path
+        crlf = git_checkout.crlf_paths(wt_path)
     else:
         kind = "apfs_staging"
+        crlf = []
         primary_root = ws_resolved
         rel_sub = ""
         dest_path.mkdir(parents=True, exist_ok=False)
@@ -313,32 +319,20 @@ def create_isolated_sandbox(
     tmp_dir.mkdir(parents=True, exist_ok=True)
     pycache_dir.mkdir(parents=True, exist_ok=True)
 
-    # 在 Git Worktree 的本地 info/exclude 中隐藏内部文件与水合软链，保持 git status 纯净
+    # 仅追加到本次新建的私有 .git，不向主仓写入忽略规则。
     if kind == "git_worktree":
-        git_ptr = sandbox_root / ".git"
-        try:
-            if git_ptr.is_file():
-                raw_gd = git_ptr.read_text(encoding="utf-8", errors="replace").strip()
-                if raw_gd.startswith("gitdir:"):
-                    gd_path = Path(raw_gd.split(":", 1)[1].strip())
-                    excl = gd_path / "info" / "exclude"
-                    excl.parent.mkdir(parents=True, exist_ok=True)
-                    ignore_lines = [
-                        SANDBOX_META_FILENAME,
-                        ".threadline-tmp/",
-                        ".threadline-pycache/",
-                        ".threadline-baseline/",
-                        *[f"/{item['rel_path']}" for item in hydrated_links],
-                    ]
-                    existing_excl = excl.read_text(encoding="utf-8", errors="replace") if excl.is_file() else ""
-                    excl.write_text(existing_excl.rstrip() + "\n" + "\n".join(ignore_lines) + "\n", encoding="utf-8")
-        except OSError:
-            pass
+        ignore_lines = [
+            f"/{SANDBOX_META_FILENAME}", "/.threadline-tmp/", "/.threadline-pycache/", "/.threadline-baseline/",
+            *[f"/{item['rel_path']}" for item in hydrated_links],
+        ]
+        with (sandbox_root / ".git/info/exclude").open("ab") as stream:
+            stream.write(("\n" + "\n".join(ignore_lines) + "\n").encode("utf-8"))
 
     main_baseline_hashes = initial_hashes
+    # Git 不跟踪空目录。静默退回根目录会把相对路径解释为另一个文件。
+    exec_cwd = checked_path(sandbox_root, rel_sub) if rel_sub else sandbox_root
     if rel_sub:
-        checked_path(sandbox_root, rel_sub)
-    exec_cwd = (sandbox_root / rel_sub) if rel_sub and (sandbox_root / rel_sub).is_dir() else sandbox_root
+        exec_cwd.mkdir(parents=True, exist_ok=True)
 
     meta: dict[str, Any] = {
         "kind": kind,
@@ -348,24 +342,29 @@ def create_isolated_sandbox(
         "sandbox_root": str(sandbox_root),
         "exec_cwd": str(exec_cwd),
         "base_sha": base_sha,
+        "crlf_paths": crlf,
         "include_dirty": include_dirty,
         "hydrated_links": hydrated_links,
         "tmp_dir": str(tmp_dir),
         "pycache_dir": str(pycache_dir),
         "main_baseline_hashes": main_baseline_hashes,
+        "main_baseline_modes": initial_modes,
         "created_at": time.time(),
     }
     atomic_write_private_json(sandbox_root / SANDBOX_META_FILENAME, meta)
     return meta
 
 
-def remove_isolated_sandbox(primary_or_ws: Path, sandbox_root: Path) -> None:
+def remove_isolated_sandbox(primary_or_ws: Path, sandbox_root: Path, *,
+                            expected_identity: list[int] | None = None) -> None:
     """安全清理 Git Worktree 或非 Git APFS 隔离沙箱（绝不追踪删除水合软链指向的主目录真实依赖）。"""
-    if sandbox_root.is_symlink():
+    if sandbox_root.name in {"", ".", ".."} or sandbox_root.is_symlink():
         raise ValueError("拒绝通过软链删除隔离目录")
     git_root = find_git_root(primary_or_ws)
     primary = (git_root or primary_or_ws).resolve()
-    sandbox_root = sandbox_root.resolve()
+    sandbox_root = sandbox_root.parent.resolve() / sandbox_root.name
+    if expected_identity is not None and sandbox_identity(sandbox_root) != expected_identity:
+        raise ValueError("隔离目录已被替换，保留原路径供人工核对")
     if primary == sandbox_root or sandbox_root in primary.parents or primary in sandbox_root.parents:
         raise ValueError("拒绝清理与主工作区重叠的目录")
     # rmtree 不跟随目录内软链。禁止读取待删沙箱提供的 unlink 路径。
@@ -409,19 +408,12 @@ def compute_sandbox_changeset(
 
     candidates: list[str] = []
     if kind == "git_worktree":
-        diff_names = _git(root, "diff", "--name-status", "-z", "--no-renames", base_sha)
-        if diff_names.returncode != 0:
-            raise RuntimeError("无法相对隔离基线提交计算变更集")
-        toks = diff_names.stdout.split(b"\0")
-        idx = 0
-        while idx + 1 < len(toks):
-            st_tok, p_tok = toks[idx], toks[idx + 1]
-            idx += 2
-            if st_tok and p_tok:
-                rel = p_tok.decode("utf-8", errors="strict")
-                if rel and not _is_internal_or_hydrated(rel, hydrated_rels):
-                    candidates.append(rel)
-        untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z").stdout.split(b"\0")
+        candidates.extend(rel for rel in changed_paths(root, base_sha)
+                          if not _is_internal_or_hydrated(rel, hydrated_rels))
+        others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+        if others.returncode != 0:
+            raise RuntimeError("无法核对未跟踪文件")
+        untracked = others.stdout.split(b"\0")
         for raw in untracked:
             if not raw:
                 continue
@@ -485,13 +477,17 @@ def compute_sandbox_changeset(
             added.append(rel)
         pairs.append((rel, sha))
 
-    digest = _sha256_bytes(
-        json.dumps({"kind": kind, "base_sha": base_sha, "changes": pairs}, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-    )
+    fingerprint = {"kind": kind, "base_sha": base_sha, "changes": pairs}
+    # 旧工单按创建时的格式核对。新单同时保护待写入文件的权限。
+    if "main_baseline_modes" in loaded_meta:
+        fingerprint["modes"] = {rel: (root / rel).stat().st_mode & 0o777 for rel in files}
+    digest = _sha256_bytes(json.dumps(fingerprint, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
 
     # 生成可读 Unified Diff（同时包含新增未跟踪文本文件的差异内容）
     diff_chunks: list[str] = []
-    if kind == "git_worktree":
+    if not max_diff_chars:
+        pass
+    elif kind == "git_worktree":
         p_res = _git(root, "diff", "-U3", base_sha)
         if p_res.returncode == 0 and p_res.stdout:
             diff_chunks.append(p_res.stdout.decode("utf-8", errors="replace"))
@@ -557,39 +553,11 @@ def compute_sandbox_changeset(
 # 第 1 层确定性代码硬门禁：文件范围校验 + 原样字面量抽检 + Seatbelt 客观执行 verify_cmds
 # ---------------------------------------------------------------------------
 
-def _normalize_scope_pattern(raw: str, primary_root: Path, workspace: Path) -> str:
-    cleaned = str(raw or "").strip()
-    if ":" in cleaned and not Path(cleaned).exists():
-        cleaned = cleaned.split(":", 1)[0].strip()
-    if not cleaned:
-        return ""
-    p = Path(cleaned).expanduser()
-    if ".." in p.parts:
-        raise ValueError("文件范围不能包含上级路径")
-    cleaned = cleaned.removeprefix("./")
-    if p.is_absolute():
-        try:
-            return str(p.resolve().relative_to(primary_root.resolve()))
-        except ValueError:
-            return cleaned.lstrip("/")
-    if workspace.resolve() != primary_root.resolve():
-        try:
-            sub = str(workspace.resolve().relative_to(primary_root.resolve()))
-            cand = f"{sub}/{cleaned}"
-            if (primary_root / cand).exists() or not (primary_root / cleaned).exists():
-                return cand
-        except ValueError:
-            pass
-    return cleaned
-
-
-def _path_matches_pattern(rel_path: str, pat: str) -> bool:
-    norm_pat = pat.rstrip("/")
-    if not norm_pat or norm_pat == ".":
-        return True
-    if rel_path == norm_pat or rel_path.startswith(norm_pat + "/"):
-        return True
-    return fnmatch.fnmatch(rel_path, pat)
+def check_delivery_unchanged(root: Path, meta: dict, digest: str, source: str) -> None:
+    """任何验收步骤都不能自行改写它负责证明的交付物。"""
+    if (load_sandbox_metadata(root) != meta
+            or compute_sandbox_changeset(root, meta, max_diff_chars=0)["digest"] != digest):
+        raise ValueError(f"{source}改变了待交付文件，请将测试输出放到临时目录后重试")
 
 
 def check_file_scope_and_locks(
@@ -599,8 +567,10 @@ def check_file_scope_and_locks(
     primary_root: Path,
     workspace: Path,
     touch_files: Iterable[str] = (),
+    cooperative_files: Iterable[str] = (),
     forbidden_files: Iterable[str] = (),
     verbatim_locks: Iterable[str] = (),
+    overlay: dict[str, bytes | None] | None = None,
 ) -> dict[str, Any]:
     """确定性核查：1) 改动文件是否越出 touch_files 或触碰 forbidden_files；2) verbatim_locks 字面量是否原样保留。"""
     allowed_pats = [
@@ -614,40 +584,55 @@ def check_file_scope_and_locks(
     forbidden_hits: list[str] = []
     out_of_scope_hits: list[str] = []
 
+    # 后端协作记录的是仓库根相对的实际路径。文件名中的 [、* 不能扩大下一轮授权。
+    exact = set(cooperative_files)
+    key = volume_key(primary_root)
     for rel in all_touched:
-        if any(_path_matches_pattern(rel, fp) for fp in forbid_pats):
+        if any(_path_matches_pattern(rel, fp) or _path_matches_pattern(key(rel), key(fp)) for fp in forbid_pats):
             forbidden_hits.append(rel)
-        elif allowed_pats and not any(_path_matches_pattern(rel, ap) for ap in allowed_pats):
+        elif allowed_pats and rel not in exact and not any(_path_matches_pattern(rel, ap) for ap in allowed_pats):
             out_of_scope_hits.append(rel)
 
     locks = [str(s) for s in verbatim_locks if isinstance(s, str) and s.strip()]
     missing_locks: list[str] = []
     if locks:
-        # 扫描所有改动文件及 touch_files 指向的目标文本文件
-        search_targets: list[Path] = []
-        for rel in changeset.get("modified_or_added") or []:
-            fp = sandbox_root / rel
-            if fp.is_file():
-                search_targets.append(fp)
+        # 改动文件优先。不要把 .threadline-baseline 中的旧文案算成已保留。
+        targets = dict.fromkeys(changeset.get("modified_or_added") or [])
         for pat in allowed_pats:
             fp = checked_path(sandbox_root, pat) if pat != "." else sandbox_root
-            if fp.is_file() and fp not in search_targets:
-                search_targets.append(fp)
-            elif fp.is_dir():
-                for child in fp.rglob("*"):
-                    if child.is_file() and not child.is_symlink() and child.stat().st_size <= 512 * 1024 and child not in search_targets:
-                        search_targets.append(child)
-        corpora: list[str] = []
-        for fp in search_targets[:60]:
+            if fp.is_file():
+                targets[pat] = None
+            elif fp.is_dir() and len(targets) < 60:
+                for cur, dirs, names in os.walk(fp):
+                    dirs[:] = sorted(d for d in dirs if d not in _STAGING_SKIP_NAMES and not d.startswith(".venv"))
+                    for name in sorted(names):
+                        child = Path(cur) / name
+                        if name in _STAGING_SKIP_NAMES or child.is_symlink() or not child.is_file():
+                            continue
+                        targets[str(child.relative_to(sandbox_root))] = None
+                        if len(targets) >= 60:
+                            break
+                    if len(targets) >= 60:
+                        break
+        # 逐文件检查，避免拼接不同文件误命中，或为少量字面量保留整批正文。
+        missing_locks = list(locks)
+        for rel in list(targets)[:60]:
+            fp = checked_path(sandbox_root, rel)
             try:
-                if fp.stat().st_size <= 1024 * 1024:
-                    corpora.append(fp.read_text(encoding="utf-8", errors="replace"))
+                if overlay and rel in overlay:
+                    data = overlay[rel]
+                    if data is None or len(data) > 1024 * 1024:
+                        continue
+                    text = data.decode("utf-8", errors="replace")
+                elif fp.is_file() and fp.stat().st_size <= 1024 * 1024:
+                    text = fp.read_text(encoding="utf-8", errors="replace")
+                else:
+                    continue
             except OSError:
                 continue
-        joined = "\n".join(corpora)
-        for lock_str in locks:
-            if lock_str not in joined:
-                missing_locks.append(lock_str)
+            missing_locks = [lock for lock in missing_locks if lock not in text]
+            if not missing_locks:
+                break
 
     scope_ok = not forbidden_hits and not out_of_scope_hits
     locks_ok = not missing_locks
@@ -815,7 +800,8 @@ def run_isolated_verify_cmds(
                 out_txt = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
                 err_txt = f"Command timed out after {timeout_sec}s"
             dur_ms = int((time.monotonic() - started) * 1000)
-            combined_tail, _ = redact_secrets((out_txt + "\n" + err_txt).strip()[-2400:])
+            redacted, _ = redact_secrets((out_txt + "\n" + err_txt).strip())
+            combined_tail = redacted[-2400:]
             ok = (rc == 0) and not timed_out
             results.append({
                 "command": cmd_str,
@@ -855,41 +841,6 @@ def run_isolated_verify_cmds(
 # 沙箱预追平合体测试（Pre-Rebase & Combined Verify）+ 0600 逐文件备份合入与一键 Undo
 # ---------------------------------------------------------------------------
 
-def _read_sandbox_base_bytes(sandbox_root: Path, meta: dict[str, Any], rel_path: str) -> bytes | None:
-    kind = str(meta.get("kind") or "git_worktree")
-    if kind == "git_worktree":
-        base_sha = str(meta.get("base_sha") or "HEAD")
-        res = _git(sandbox_root, "show", f"{base_sha}:{rel_path}")
-        return res.stdout if res.returncode == 0 else None
-    base_f = checked_path(sandbox_root, ".threadline-baseline/" + rel_path)
-    if file_hash(base_f) != meta["main_baseline_hashes"].get(rel_path):
-        raise ValueError("三方合并基线文件已被更改")
-    return base_f.read_bytes() if base_f.is_file() else None
-
-
-def _three_way_merge_bytes(base_bytes: bytes, sandbox_bytes: bytes, main_bytes: bytes) -> tuple[bool, bytes]:
-    """调用 `git merge-file -p` 执行内存级三方文本合并；二进制或存在行级冲突时返回 (False, b'')。"""
-    if b"\x00" in base_bytes[:2048] or b"\x00" in sandbox_bytes[:2048] or b"\x00" in main_bytes[:2048]:
-        return (True, sandbox_bytes) if sandbox_bytes == main_bytes else (False, b"")
-    with tempfile.TemporaryDirectory(prefix="tl-3way-") as tmp:
-        td = Path(tmp)
-        f_curr = td / "sandbox"
-        f_base = td / "base"
-        f_other = td / "main"
-        f_curr.write_bytes(sandbox_bytes)
-        f_base.write_bytes(base_bytes)
-        f_other.write_bytes(main_bytes)
-        res = subprocess.run(
-            ["git", "merge-file", "-p", "-L", "sandbox", "-L", "base", "-L", "main", str(f_curr), str(f_base), str(f_other)],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        if res.returncode == 0:
-            return True, res.stdout
-        return False, res.stdout
-
-
 def pre_rebase_and_apply_sandbox(
     sandbox_root: Path,
     *,
@@ -901,167 +852,107 @@ def pre_rebase_and_apply_sandbox(
     force: bool = False,
     verify_timeout_sec: int = 120,
     expected_digest: str = "",
+    preview: bool = False,
+    review_token: str | None = None,
+    contract: dict[str, Any] | None = None,
+    record_apply: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """先在隔离沙箱内追平主目录期间的新增改动并重跑合体测试，全绿后再生成 0600 逐文件备份并原子写入主目录。"""
-    sb_root = sandbox_root.resolve(strict=True)
-    meta = load_sandbox_metadata(sb_root)
+    """preview 仅计算计划。真正写入时从磁盘重新计算，不信任上一次预览。"""
+    if (preview and force) or (review_token is not None and (preview or force)):
+        raise ValueError("预览和带 review_token 的合入均不能强制覆盖，令牌仅用于 apply")
+    root = sandbox_root.resolve(strict=True)
+    meta = load_sandbox_metadata(root)
     if meta is None:
-        raise ValueError(f"隔离沙箱缺少元数据文件：{sb_root}")
-
-    primary_root = Path(str(meta["primary_root"])).resolve(strict=True)
-    hydrated_rels = {
-        str(item.get("rel_path") or "")
-        for item in (meta.get("hydrated_links") or [])
-        if item.get("rel_path")
-    }
-
-    cs = compute_sandbox_changeset(sb_root, meta)
+        raise ValueError(f"隔离沙箱缺少元数据文件：{root}")
+    cs = compute_sandbox_changeset(root, meta, max_diff_chars=0)
     if expected_digest and cs["digest"] != expected_digest:
-        raise ValueError("沙箱内容与已验收的变更不符")
-    sb_touched = set([*cs["modified_or_added"], *cs["deleted"]])
-    if not sb_touched:
-        return {"applied": False, "reason": "隔离沙箱内无任何有效文件变更", "changeset": cs}
-
-    # 1. 检测主目录自该工单启动以来有哪些文件发生了变化
-    orig_main_hashes: dict[str, str] = dict(meta.get("main_baseline_hashes") or {})
-    if meta["kind"] == "git_worktree" and not force:
-        # 未镜像的 WIP、被忽略或超出镜像上限的原件，不能被当成新文件覆盖。
-        for rel in sb_touched:
-            base = _read_sandbox_base_bytes(sb_root, meta, rel)
-            if (_sha256_bytes(base) if base is not None else None) != orig_main_hashes.get(rel):
-                raise ValueError(f"隔离基线未包含派单时的主目录原件，拒绝覆盖：{rel}")
-    curr_main_hashes = _capture_flat_tree_hashes(primary_root, ignore_rels=hydrated_rels, home=home)
-
-    main_drifted_files: list[str] = []
-    for rel, sha in curr_main_hashes.items():
-        if orig_main_hashes.get(rel) != sha:
-            main_drifted_files.append(rel)
-    for rel in orig_main_hashes:
-        if rel not in curr_main_hashes:
-            main_drifted_files.append(rel)
-    main_drifted_files = sorted(set(main_drifted_files))
-
-    pre_rebased = False
-    combined_verify_report: dict[str, Any] | None = None
-
-    # 2. 若主目录发生过变化（如先合入了并行工单 A，或用户编辑了其他文件）：先在当前沙箱追平并跑合体测试！
-    if main_drifted_files and not force:
-        conflicts: list[str] = []
-        staged_merges: dict[str, bytes | None] = {}
-
-        if len(main_drifted_files) > 300:
-            raise ValueError("主目录变化超过 300 个文件，请重新派单")
-        merge_budget = 64 * 1024 * 1024
-        for rel in main_drifted_files:
-            main_fp = checked_path(primary_root, rel)
-            main_exists = main_fp.is_file() and not main_fp.is_symlink()
-            if main_exists:
-                merge_budget -= main_fp.stat().st_size
-                if merge_budget < 0:
-                    raise ValueError("预追平内容超过 64 MiB，请重新派单")
-            if rel not in sb_touched:
-                staged_merges[rel] = main_fp.read_bytes() if main_exists else None
-                continue
-            # 同一文件在主目录与沙箱均被改动 -> 尝试三方合并
-            sb_fp = checked_path(sb_root, rel)
-            sb_exists = sb_fp.is_file() and not sb_fp.is_symlink()
-            if not main_exists and not sb_exists:
-                continue
-            if not main_exists or not sb_exists:
-                conflicts.append(rel)
-                continue
-            base_b = _read_sandbox_base_bytes(sb_root, meta, rel)
-            if base_b is None or _sha256_bytes(base_b) != orig_main_hashes.get(rel):
-                if file_hash(sb_fp) != file_hash(main_fp):
-                    conflicts.append(rel)
-                continue
-            ok_merge, merged_b = _three_way_merge_bytes(base_b, sb_fp.read_bytes(), main_fp.read_bytes())
-            if not ok_merge:
-                conflicts.append(rel)
-            else:
-                staged_merges[rel] = merged_b
-
-        if conflicts:
-            return {
-                "applied": False,
-                "conflict": True,
-                "conflicting_files": conflicts,
-                "reason": (
-                    f"主目录在派单期间同步修改了同一文件且存在行级冲突（{', '.join(conflicts)}）。"
-                    "主目录保持完好；可调用 peer_iterate 让执行端在隔离沙箱内消解冲突后再合入。"
-                ),
+        raise ValueError("沙箱内容与已验收的变更不符，请先返工验收")
+    primary = Path(meta["primary_root"]).resolve(strict=True)
+    workspace = original_workspace(meta, home)
+    hydrated = {link["rel_path"] for link in meta["hydrated_links"]}
+    current_modes: dict[str, int] = {}
+    current = _capture_flat_tree_hashes(primary, ignore_rels=hydrated, home=home, modes=current_modes)
+    plan = build_plan(root, meta, cs, current, current_modes, exchange_id=exchange_id, home=home,
+                      check_locks=bool((contract or {}).get("verbatim_locks")),
+                      commands=[cmd.strip() for cmd in verify_cmds if cmd.strip()], force=force)
+    if review_token is not None and review_token != plan.review_token:
+        raise ValueError("预览已过期或与当前工单不符。请重新 preview 并确认最新改动。")
+    blocked = plan.blocked()
+    if contract:
+        checks = check_file_scope_and_locks(
+            root, cs, primary_root=primary, workspace=workspace,
+            touch_files=contract.get("touch_files") or [], forbidden_files=contract.get("forbidden_files") or [],
+            cooperative_files=contract.get("cooperative_files", []),
+            verbatim_locks=contract.get("verbatim_locks") or [],
+            overlay=plan.overlay,
+        )
+        if not checks["scope_ok"]:
+            blocked = {
+                "scope_failed": True, "forbidden_hits": checks["forbidden_hits"],
+                "out_of_scope_hits": checks["out_of_scope_hits"],
+                "reason": "改动超出原工单允许的文件范围。请恢复越界文件后重新验收。", "next_action": "iterate",
             }
+        elif not blocked and not checks["locks_ok"]:
+            blocked = {"combined_verify_failed": True, "reason": "合并后缺少必须保留的原文，请返工后再合入。"}
+    if preview:
+        return plan.preview(blocked)
+    if blocked:
+        return {"applied": False, **blocked}
 
-        # 在沙箱内逐文件追平。验证失败保留现场，必须重新返工验收。
-        for rel, content_or_none in staged_merges.items():
-            target_in_sb = checked_path(sb_root, rel)
-            if content_or_none is None:
-                if target_in_sb.is_file() and not target_in_sb.is_symlink():
-                    target_in_sb.unlink()
-            else:
-                target_in_sb.parent.mkdir(parents=True, exist_ok=True)
-                # 不直接覆盖潜在硬链接的 inode。
-                with tempfile.NamedTemporaryFile(dir=target_in_sb.parent, delete=False) as stage:
-                    try:
-                        stage.write(content_or_none)
-                        stage.flush()
-                        if target_in_sb.exists():
-                            os.fchmod(stage.fileno(), target_in_sb.stat().st_mode & 0o777)
-                        os.replace(stage.name, target_in_sb)
-                    finally:
-                        Path(stage.name).unlink(missing_ok=True)
-        pre_rebased = True
+    report = None
+    with prepared_sources(plan) as sources:
+        # 经预览确认的合入始终复验，覆盖只读依赖等未纳入普通文件快照的变化。
+        if plan.commands and (force or plan.drift or plan.preserved_modes or review_token is not None):
+            with verification_overlay(plan, sources):
+                before = compute_sandbox_changeset(root, meta, max_diff_chars=0)["digest"]
+                report = run_isolated_verify_cmds(
+                    root, plan.commands, meta=meta, home=home, timeout_sec=verify_timeout_sec,
+                )
+                check_delivery_unchanged(root, meta, before, "合体验证")
+                if not report["passed"]:
+                    return {
+                        "applied": False, "combined_verify_failed": True,
+                        "pre_rebased_files": plan.drift, "verify_report": report,
+                        "reason": "合体测试未通过。主目录未改动，已撤销临时同步。请根据测试结果返工。",
+                    }
+        return _commit_plan(plan, sources, meta, backups_dir, task_slug, exchange_id, home, force, report, record_apply)
 
-        cmd_list = [str(c).strip() for c in verify_cmds if isinstance(c, str) and str(c).strip()]
-        if cmd_list:
-            before_verify = compute_sandbox_changeset(sb_root, meta)["digest"]
-            combined_verify_report = run_isolated_verify_cmds(
-                sb_root,
-                cmd_list,
-                meta=meta,
-                home=home,
-                timeout_sec=verify_timeout_sec,
-            )
-            if load_sandbox_metadata(sb_root) != meta or compute_sandbox_changeset(sb_root, meta)["digest"] != before_verify:
-                raise ValueError("合体验证修改了待合入的沙箱文件，请重新验收")
-            if not combined_verify_report["passed"]:
-                return {
-                    "applied": False,
-                    "combined_verify_failed": True,
-                    "pre_rebased_files": main_drifted_files,
-                    "verify_report": combined_verify_report,
-                    "reason": (
-                        "隔离沙箱追平主目录最新改动后，合体测试未通过（主目录毫发无损）。"
-                        "请调用 peer_iterate 让执行端在已追平的沙箱内修复兼容性后再合入。"
-                    ),
-                }
 
-    # 3. 验证结束后才占用目录锁。仅回写工单原本触碰的文件。
+def _commit_plan(plan: MergePlan, sources: dict[str, Path | None], meta: dict, backups_dir: Path,
+                 task_slug: str, exchange_id: str, home: Path, force: bool, report: dict | None,
+                 record_apply: Callable[[str], None] | None) -> dict:
+    # 锁内只做最后一次复查、备份和写回，避免慢测试阻塞其他工单。
+    sb_root, primary_root = plan.sandbox, plan.primary
+    hydrated_rels = {link["rel_path"] for link in meta["hydrated_links"]}
     if any(Path(label).name != label for label in (task_slug, exchange_id)):
         raise ValueError("非法备份标识")
     with storage_lock(backups_dir):
+        recovery.require_resolved(recovery.pending(backups_dir).get(exchange_id))
         if load_sandbox_metadata(sb_root) != meta:
             raise ValueError("沙箱元数据已变化")
-        if _capture_flat_tree_hashes(primary_root, ignore_rels=hydrated_rels, home=home) != curr_main_hashes:
+        final_modes: dict[str, int] = {}
+        final = _capture_flat_tree_hashes(primary_root, ignore_rels=hydrated_rels, home=home, modes=final_modes)
+        if final != plan.current or final_modes != plan.current_modes:
             raise ValueError("验证期间主工作区再次变化，请重试")
         files = {}
         expected = {}
         created_dirs = set()
-        for rel in sorted(sb_touched):
-            src = checked_path(sb_root, rel)
+        if compute_sandbox_changeset(sb_root, meta, max_diff_chars=0)["digest"] != plan.changes["digest"]:
+            raise ValueError("沙箱已变化，请重新验收")
+        for rel in plan.targets:
+            src = sources[rel] if rel in sources else checked_path(sb_root, rel)
             dst = checked_path(primary_root, rel)
             if is_forbidden_path(dst, home=home):
                 raise ValueError(f"敏感路径禁止写入：{rel}")
-            incoming = file_hash(src)
-            want = cs["file_hashes"].get(rel)
-            if pre_rebased and rel in staged_merges:
-                merged = staged_merges[rel]
-                want = None if merged is None else _sha256_bytes(merged)
-            if incoming != want:
+            incoming = plan.incoming_hash(rel)
+            if (file_hash(src) if src else None) != incoming:
                 raise ValueError(f"待合入文件已变化：{rel}")
-            expected[rel] = curr_main_hashes.get(rel)
+            expected[rel] = plan.current.get(rel)
             if incoming is not None:
-                files[rel] = (src, (dst if dst.exists() else src).stat().st_mode, incoming)
+                mode = (dst if dst.exists() else src).stat().st_mode & 0o777
+                if mode != plan.modes[rel]:
+                    raise ValueError(f"待合入文件权限已变化：{rel}")
+                files[rel] = (src, mode, incoming)
                 for parent in dst.parents:
                     if parent == primary_root:
                         break
@@ -1084,29 +975,35 @@ def pre_rebase_and_apply_sandbox(
                 "existed_before": {r: {"sha256": h, "mode": m} for r, (_, m, h) in saved.items() if h},
                 "added_by_apply": [r for r in applied_files if expected[r] is None],
                 "post_apply_hashes": {r: files[r][2] for r in applied_files},
+                "post_apply_modes": {r: files[r][1] & 0o777 for r in applied_files},
                 "deleted_files": deleted_files,
                 "created_dirs": sorted(created_dirs, key=lambda x: len(Path(x).parts)),
             })
+            # 原件和清单齐全后、第一次修改主目录前先保护恢复包。
+            recovery.begin(bundle_dir, "apply")
 
         try:
             files_store.mkdir(mode=0o700)
-            commit_files(primary_root, files, files_store, expected, write_manifest)
+            commit_files(primary_root, files, files_store, expected, write_manifest,
+                         expected_modes=plan.current_modes,
+                         after_write=(lambda: record_apply(str(bundle_dir))) if record_apply else None)
         except RecoveryRequired:
-            (bundle_dir / ".recovery-required").touch(mode=0o600)
             raise
         except BaseException:
             shutil.rmtree(bundle_dir)
             raise
+        warnings = recovery.finish(bundle_dir)
 
     return {
+        **({"cleanup_warnings": warnings} if warnings else {}),
         "applied": True,
-        "pre_rebased": pre_rebased,
-        "main_drifted_files": main_drifted_files,
-        "combined_verify_report": combined_verify_report,
+        "pre_rebased": bool(plan.drift and not force),
+        "main_drifted_files": plan.drift,
+        "combined_verify_report": report,
         "applied_files": applied_files,
         "deleted_files": deleted_files,
         "undo_bundle_path": str(bundle_dir),
-        "digest": cs["digest"],
+        "digest": plan.changes["digest"],
     }
 
 
@@ -1116,6 +1013,8 @@ def undo_applied_bundle(
     *,
     force: bool = False,
     consume_bundle: bool = True,
+    record_undo: Callable[[], None] | None = None,
+    expected_exchange_id: str | None = None,
 ) -> dict[str, Any]:
     """根据 0600 逐文件原件备份包无损撤回已合入工单（默认校验合入后文件未被二次手改覆写）。"""
     raw = Path(undo_bundle_path).expanduser()
@@ -1123,14 +1022,17 @@ def undo_applied_bundle(
         raise ValueError("非法撤回目录")
     bundle = raw.resolve(strict=True)
     with storage_lock(bundle.parent):
-        return _undo_locked(workspace, bundle, force, consume_bundle)
+        return _undo_locked(workspace, bundle, force, consume_bundle, record_undo, expected_exchange_id)
 
 
-def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: bool) -> dict[str, Any]:
+def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: bool,
+                 record_undo: Callable[[], None] | None, expected_exchange_id: str | None) -> dict[str, Any]:
     manifest_file = bundle / "manifest.json"
     if manifest_file.is_symlink() or not manifest_file.is_file():
         raise ValueError(f"未找到有效的撤回备份清单：{manifest_file}")
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    if expected_exchange_id and manifest.get("exchange_id") != expected_exchange_id:
+        raise ValueError("撤回备份与工单 ID 不匹配")
     primary_root = Path(str(manifest["primary_root"])).resolve(strict=True)
 
     ws_resolved = workspace.expanduser().resolve()
@@ -1138,8 +1040,20 @@ def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: boo
     ws_root = ws_git.resolve() if ws_git is not None else ws_resolved
     if ws_root != primary_root:
         raise ValueError(f"拒绝跨项目执行撤回：备份归属 {primary_root}，当前工作区 {ws_resolved}")
+    if recovery.protected(bundle):
+        recovery.require_resolved(bundle)
 
     post_hashes: dict[str, str] = dict(manifest.get("post_apply_hashes") or {})
+    post_modes = manifest.get("post_apply_modes")
+    if post_modes is None and not force:
+        # 5.1 写回时原有文件沿用原权限，新增文件的权限则无从推断。
+        if manifest["added_by_apply"]:
+            raise ValueError("旧版撤回包未记录新增文件的权限。请先备份并核对这些文件，再决定是否强制撤回。")
+        post_modes = {
+            rel: int(info["mode"]) & 0o777 for rel, info in manifest["existed_before"].items() if rel in post_hashes
+        }
+    if post_modes is not None and set(post_modes) != set(post_hashes):
+        raise ValueError("备份权限清单不完整")
     files = {}
     expected = {}
     restored_files = []
@@ -1159,22 +1073,34 @@ def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: boo
         current = file_hash(checked_path(primary_root, rel))
         if not force and current != post_hashes.get(rel):
             raise ValueError(f"合入后文件已修改，拒绝覆盖撤回：{rel}")
+        if not force and current is not None and post_modes is not None:
+            if stat.S_IMODE(checked_path(primary_root, rel).stat().st_mode) != post_modes[rel]:
+                raise ValueError(f"合入后文件权限已修改，拒绝覆盖撤回：{rel}")
         expected[rel] = current
 
-    scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=bundle.parent))
+    scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=bundle))
     try:
-        commit_files(primary_root, files, scratch, expected)
+        commit_files(
+            primary_root, files, scratch, expected,
+            before_write=lambda saved: recovery.begin(bundle, "undo", rollback=scratch, saved=saved),
+            expected_modes=None if force else post_modes, after_write=record_undo,
+        )
     except RecoveryRequired:
         raise
     except BaseException:
+        recovery.finish(bundle)
         shutil.rmtree(scratch)
         raise
-    shutil.rmtree(scratch)
+    warnings = recovery.finish(bundle) if not consume_bundle else []
+    for directory in ([scratch, bundle] if consume_bundle else [scratch]):
+        try:
+            shutil.rmtree(directory)
+        except OSError:
+            warnings.append(f"撤回已完成，未能删除备份目录：{directory}")
     remove_empty_dirs(primary_root, manifest.get("created_dirs", []))
-    if consume_bundle:
-        shutil.rmtree(bundle)
 
     return {
+        **({"cleanup_warnings": warnings} if warnings else {}),
         "undone": True,
         "bundle_cleaned": bool(consume_bundle and not bundle.exists()),
         "task_slug": manifest.get("task_slug", ""),
@@ -1230,7 +1156,7 @@ def prune_threadline_storage(
         patch_files: list[tuple[float, Path]] = []
         for item in list(backups_dir.iterdir()):
             try:
-                if item.is_symlink() or (item / ".recovery-required").exists():
+                if item.is_symlink() or recovery.protected(item):
                     continue
                 if item.is_dir() and item.name.startswith("undo-"):
                     mf = item / "manifest.json"

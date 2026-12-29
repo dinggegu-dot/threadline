@@ -1,20 +1,10 @@
-"""Threadline — 前店定方案、后厂隔离施工与双层自动监工的多软件原生协同引擎。
-
-v5.0.0 在 100% 兼容 v4 全部 12 项工具与安全红线的基础上，完成核心工作流跃迁：
-1. 契约化隔离派单与双层自动监工（peer_delegate / peer_iterate / peer_apply）：
-   5+3 施工契约（目标/禁区/文件边界/原样锁死文案/实测命令 + AST 符号切片/实时 AGENTS.md/环境清单），
-   底层 Seatbelt 独立跑测试 + 文件越界与文案核验自动打回（累计自动返工 <=2 轮 + 智能熔断）；
-2. 统一隔离沙箱（IsolatedWorkspace）：Git 仓库自动挂载只读虚拟环境软链（.venv / node_modules）跑真实测试，
-   非 Git 目录（如简历、独立方案文件夹）自动构建 APFS 写时复制隔离区，统一支持多轮返工、沙箱预追平合体测试与 0600 逐文件 undo；
-3. 双向长板释放与零冷卡顿：新增 output_mode='prose' 纯原稿通道保住文字活人味，探测缓存过期秒回 + 后台静默刷新，
-   脱离父进程的独立后台 Worker，以及 Antigravity always_on 常驻协同规则与父子嵌套仓状态感知。
-"""
+"""Threadline 连接本机编程助手，在隔离区内协作、验收和审阅改动。"""
 from __future__ import annotations
 
 import re
 import uuid
 
-__version__ = "5.1.0"
+__version__ = "5.2.0"
 
 BUILTIN_RUNTIMES = ("codex", "antigravity", "claude_code", "deepseek")
 # 向后兼容旧导出名
@@ -107,6 +97,8 @@ def normalize_task_slug(raw_slug: str | None, fallback_text: str = "") -> str:
         if cand and cand[0] in "-_":
             cand = "t" + cand
         cand = cand[:48].rstrip("-_")
+        if re.fullmatch(r"ex-[0-9a-f]{12}", cand):
+            raise ValueError("task_slug 不能使用 exchange_id 的格式，请换一个工单名")
         if cand and cand not in ("latest", "all", "none") and SAFE_TASK_SLUG_RE.fullmatch(cand):
             return cand
         raise ValueError(

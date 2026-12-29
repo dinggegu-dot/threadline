@@ -20,6 +20,7 @@ import sys
 from typing import Any, Iterable
 
 from .config import is_forbidden_path, redact_secrets
+from .git_commands import git
 
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -64,13 +65,7 @@ def parse_file_symbol_spec(raw: str) -> tuple[str, str]:
 def _git_changed_line_ranges(git_root: Path, rel_path: str) -> list[tuple[int, int]]:
     """通过 `git diff -U0 HEAD -- <rel_path>` 获取目标文件当前脏改动的精确新行号区间。"""
     try:
-        res = subprocess.run(
-            ["git", "diff", "-U0", "HEAD", "--", rel_path],
-            cwd=str(git_root),
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
+        res = git(git_root, "diff", "-U0", "HEAD", "--", rel_path, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return []
     if res.returncode != 0 or not res.stdout:
@@ -163,20 +158,26 @@ def slice_single_file_smart(
     req_syms = [s.strip() for s in requested_symbols if s and s.strip()]
     chg_ranges = list(changed_ranges)
 
-    # 小文件直接全量带行号内联
-    full_numbered = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(lines))
-    if total_lines <= 320 and len(full_numbered) <= min(14000, max_chars):
-        block = (
-            f"### 文件: {label} (sha256={sha16}, lines={total_lines}, mode=full, complete=yes)\n"
-            f"{full_numbered}"
-        )
+    base_manifest = {"path": label, "abs_path": str(file_path), "sha256": sha16}
+    source_line_count = len(raw_text.splitlines())
+    if total_lines != source_line_count:
+        # 多行凭据集体脱敏后不能沿用错位的源文件行号。
+        header = f"### 文件: {label}（多行内容已脱敏，行号不可用）"
+        block = (header + "\n" + safe_text)[:max_chars] if len(header) <= max_chars else ""
         return block, {
-            "path": label,
-            "abs_path": str(file_path),
-            "sha256": sha16,
-            "lines": total_lines,
-            "mode": "full",
-            "complete": True,
+            **base_manifest, "lines": source_line_count, "mode": "redacted", "complete": False, "line_ranges": [],
+        }, []
+
+    # 小文件直接全量带行号内联，文件头也计入发送预算。
+    full_numbered = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(lines))
+    full_block = (
+        f"### 文件: {label} (sha256={sha16}, lines={total_lines}, mode=full, complete=yes)\n"
+        f"{full_numbered}"
+    )
+    if total_lines <= 320 and len(full_block) <= min(14000, max_chars):
+        return full_block, {
+            **base_manifest, "lines": total_lines, "mode": "full", "complete": True,
+            "line_ranges": [(1, total_lines)] if total_lines else [],
         }, req_syms
 
     matched_symbols: list[str] = []
@@ -248,28 +249,36 @@ def slice_single_file_smart(
         f"### 文件: {label} (sha256={sha16}, lines={total_lines}, mode=ast_smart_slice, complete=partial)"
     ]
     if outline_lines:
-        parts.append("[符号/结构大纲]\n" + "\n".join(outline_lines))
+        outline = "[符号/结构大纲]\n" + "\n".join(outline_lines)
+        if len(outline) + len(parts[0]) + 200 <= max_chars:
+            parts.append(outline)
 
-    used = sum(len(p) for p in parts)
+    used = sum(len(p) + 1 for p in parts) - 1
+    line_ranges = []
     for w_start, w_end in merged_wins:
-        seg_lines = [f"{ln_no}: {lines[ln_no - 1]}" for ln_no in range(w_start, w_end + 1)]
-        seg_txt = f"[切片 L{w_start}-L{w_end}]\n" + "\n".join(seg_lines)
-        if used + len(seg_txt) > max_chars:
-            remain = max_chars - used - 80
-            if remain > 240:
-                parts.append(seg_txt[:remain] + f"\n...[窗口截断，文件共 {total_lines} 行]...")
+        # 只登记确实发送的完整源代码行。剩余预算不足时停止整个窗口。
+        body = []
+        width = len(f"[切片 L{w_start}-L{w_end}]") + 1
+        for ln_no in range(w_start, w_end + 1):
+            numbered = f"{ln_no}: {lines[ln_no - 1]}"
+            if used + width + len(numbered) + 1 > max_chars:
+                break
+            body.append(numbered)
+            width += len(numbered) + 1
+        if not body:
             break
-        parts.append(seg_txt)
-        used += len(seg_txt)
+        sent_end = w_start + len(body) - 1
+        block = f"[切片 L{w_start}-L{sent_end}]\n" + "\n".join(body)
+        parts.append(block)
+        used += len(block) + 1
+        line_ranges.append((w_start, sent_end))
+        if sent_end < w_end:
+            break
 
-    return "\n".join(parts), {
-        "path": label,
-        "abs_path": str(file_path),
-        "sha256": sha16,
-        "lines": total_lines,
-        "mode": "ast_smart_slice",
-        "complete": False,
-        "symbols": matched_symbols[:12],
+    block = "\n".join(parts) if len(parts[0]) <= max_chars else ""
+    return block, {
+        **base_manifest, "lines": total_lines, "mode": "ast_smart_slice", "complete": False,
+        "symbols": matched_symbols[:12], "line_ranges": line_ranges,
     }, matched_symbols
 
 
@@ -413,10 +422,8 @@ def build_smart_context_slices(
         try:
             label = str(rp.relative_to(ws_resolved))
         except ValueError:
-            try:
-                label = str(rp.relative_to(base_root))
-            except ValueError:
-                label = str(rp)
+            # 两个工作区可能有同名文件。显示绝对路径可直接用于审阅定位。
+            label = str(rp)
 
         chg_ranges: list[tuple[int, int]] = []
         if git_root is not None:
@@ -426,7 +433,8 @@ def build_smart_context_slices(
             except ValueError:
                 chg_ranges = []
 
-        rem = min(max_file_chars, max_total_chars - used_chars)
+        separator_chars = 2 if blocks else 0
+        rem = min(max_file_chars, max_total_chars - used_chars - separator_chars)
         if rem < 400:
             break
         try:
@@ -439,17 +447,21 @@ def build_smart_context_slices(
             )
         except OSError:
             continue
+        if not block_txt:
+            continue
         blocks.append(block_txt)
         manifest.append(meta)
         for s in hit_syms:
             if s not in discovered_syms:
                 discovered_syms.append(s)
-        used_chars += len(block_txt)
+        used_chars += separator_chars + len(block_txt)
 
     if discovered_syms and (max_total_chars - used_chars) > 800:
         ref_lines = find_symbol_references(base_root, discovered_syms, home=home, max_hits=10)
         if ref_lines:
-            blocks.append("### 同仓关键符号调用/引用索引\n" + "\n".join(ref_lines))
+            refs = "### 同仓关键符号调用/引用索引\n" + "\n".join(ref_lines)
+            if len(refs) + used_chars + 2 <= max_total_chars:
+                blocks.append(refs)
 
     return "\n\n".join(blocks), manifest
 

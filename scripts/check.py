@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Threadline v2 一键离线回归测试入口（零账号、零网络、纯标准库）。"""
+"""运行 Threadline 离线回归。使用标准库、临时项目和模拟的助手。"""
 from __future__ import annotations
 
 from pathlib import Path

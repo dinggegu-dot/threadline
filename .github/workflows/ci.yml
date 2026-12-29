@@ -19,4 +19,29 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: /usr/bin/python3 -B scripts/check.py
+      - name: Check tracked files, documentation and pull request history
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n "$BASE_SHA" ]]; then
+            /usr/bin/python3 -B scripts/check_repository.py --since "$BASE_SHA"
+            git diff --check "$BASE_SHA" HEAD
+          else
+            /usr/bin/python3 -B scripts/check_repository.py
+          fi
+      - name: Check isolation and protocol support
+        run: /usr/bin/python3 -B -m threadline doctor
+      - name: Run the offline test suite
+        run: /usr/bin/python3 -B scripts/check.py
+      - name: Resume open Git and directory tasks from Threadline 5.1
+        run: /usr/bin/python3 -B scripts/check_upgrade.py --baseline-ref f3a58deb2e0e1fcfe41f0c4209ad640985408ada
+      - name: Check protocol, Git isolation and recovery with the runner's default Python
+        env:
+          PYTHONPATH: tests
+        run: |
+          python3 --version
+          python3 -B -m unittest test_host_startup test_ledger_open test_history_search \
+            test_history_values test_job_recovery test_git_isolation test_sandbox_lifecycle \
+            test_publish_race test_recovery test_review_diagnostics test_undo_selection \
+            test_public_entrypoints.ProcessTests.test_invalid_json_does_not_end_session \
+            test_public_entrypoints.ProcessTests.test_stdio_depth_limit_counts_containers_and_recovers_from_invalid_keys

@@ -151,3 +151,26 @@ class ServiceBoundsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "堆叠"):
             self.svc.peer_delegate(self.ws, "second", stack_on="base")
         self.assertEqual((self.ws / "index.html").read_text(), "user edit")
+
+    def test_batch_pins_are_all_validated_before_replacing_existing_items(self):
+        original = self.svc.peer_pin_memory(self.ws, action="upsert", key="a", title="Policy", content="old")
+        with self.assertRaises(ValueError):
+            self.svc.peer_pin_memory(self.ws, action="batch_upsert", items=[
+                {"key": "a", "title": "Policy", "content": "changed"},
+                {"title": "invalid", "content": "   "},
+            ])
+        active = self.svc.ledger.list_pins(self.ws)
+        self.assertEqual([pin["id"] for pin in active], [original["pin"]["id"]])
+
+    def test_sqlite_failure_rolls_back_entire_batch_and_active_flags(self):
+        import sqlite3
+        self.svc.peer_pin_memory(self.ws, action="upsert", key="a", title="Policy", content="old")
+        with sqlite3.connect(str(self.paths.ledger_db)) as db:
+            db.execute("""CREATE TRIGGER fail_last BEFORE INSERT ON project_pins
+                          WHEN NEW.title = 'fail' BEGIN SELECT RAISE(ABORT, 'injected'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.svc.peer_pin_memory(self.ws, action="batch_upsert", items=[
+                {"key": "a", "title": "Policy", "content": "new"},
+                {"title": "fail", "content": "last"},
+            ])
+        self.assertEqual([x["content"] for x in self.svc.ledger.list_pins(self.ws, include_inactive=True)], ["old"])

@@ -5,7 +5,7 @@
 2. Codex `thread_items` 倒序 `LIMIT` 截断、AGY `transcript.jsonl` 尾部块读取，且凭据脱敏仅作用于最终保留的 `max_turns` 条消息；
 3. 新增轻量 `latest_session_header` 供 `bridge_status` 与智能路由使用，零正文解析开销；
 4. Claude / DeepSeek / 自定义 JSONL 会话头按 `(path, dev, ino, mtime_ns, size)` 内存缓存；DeepSeek 多帧 `.zstd` 缓存未命中时合并为**单次批量 Node 解码**；
-5. `search_sessions` 并发跨引擎执行，结合 SQLite `LIKE` 与文本行预筛后再做 JSON 解析与脱敏，实测提速 >100×。
+5. `search_sessions` 并发跨引擎执行，对 SQLite 和 JSONL 预筛后核对实际可见的消息。
 """
 from __future__ import annotations
 
@@ -27,8 +27,10 @@ from urllib.parse import unquote, urlparse
 
 from . import BUILTIN_RUNTIMES, normalize_runtime
 from .config import BridgePaths, CustomHarnessSpec, fast_git_root, load_custom_harness_specs, redact_secrets
+from .history_match import LiteralQuery
 
 
+SESSION_SEARCH_WINDOW = 20
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>")
 _INTERNAL_PREFIXES = (
     "<heartbeat",
@@ -100,29 +102,31 @@ class SessionSnapshot:
 def _iso_from_ts(ts: float) -> str:
     if not ts:
         return ""
-    return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
+    except (OSError, ValueError, OverflowError):
+        return ""
 
 
 def _parse_iso_to_ts(raw: str | int | float | None) -> float:
     if raw is None:
         return 0.0
-    if isinstance(raw, (int, float)):
-        val = float(raw)
-        return val / 1000.0 if val > 1e12 else val
-    text = str(raw).strip()
-    if not text:
-        return 0.0
-    if text.isdigit():
-        val = float(text)
-        return val / 1000.0 if val > 1e12 else val
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
     try:
+        if isinstance(raw, (int, float)) or str(raw).strip().isdigit():
+            val = float(raw)
+            ts = val / 1000.0 if val > 1e12 else val
+            datetime.fromtimestamp(ts, tz=timezone.utc)  # 隔离非有限数或超出日期范围的旧记录
+            return ts
+        text = str(raw).strip()
+        if not text:
+            return 0.0
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
         dt = datetime.fromisoformat(text)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
-    except ValueError:
+    except (OSError, ValueError, OverflowError):
         return 0.0
 
 
@@ -152,14 +156,17 @@ def _make_group_scorer(workspaces: tuple[Path, ...]):
     memo: dict[str, int] = {}
 
     def _score(candidate_path: str) -> int:
-        if not candidate_path:
+        if not isinstance(candidate_path, str) or not candidate_path:
             return 0
         hit = memo.get(candidate_path)
         if hit is not None:
             return hit
         try:
-            cand = Path(candidate_path).expanduser().resolve()
-        except OSError:
+            path = Path(candidate_path).expanduser()
+            if not path.is_absolute():
+                return 0
+            cand = path.resolve()
+        except (OSError, ValueError, RuntimeError):
             memo[candidate_path] = 0
             return 0
         cand_git = fast_git_root(cand)
@@ -328,11 +335,15 @@ def list_codex_sessions(
 def _parse_codex_item(raw_json: str) -> tuple[str, str] | None:
     try:
         msg = json.loads(raw_json)
-    except ValueError:
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(msg, dict):
         return None
     if msg.get("type") == "userMessage":
         bits = []
-        for part in msg.get("content") or []:
+        for part in msg["content"] if isinstance(msg.get("content"), list) else []:
+            if not isinstance(part, dict):
+                continue
             ptype = part.get("type")
             if ptype == "text":
                 body = str(part.get("text") or "")
@@ -1574,47 +1585,46 @@ def _extract_snippet(text: str, q_low: str, role: str) -> str | None:
     if pos == -1:
         return None
     safe_text, _ = redact_secrets(text)
-    pos2 = safe_text.casefold().find(q_low)
-    if pos2 == -1:
+    folded = safe_text.casefold()
+    begin = folded.find(q_low)
+    if begin == -1:
         return None
-    start = max(0, pos2 - 90)
-    end = min(len(safe_text), pos2 + len(q_low) + 150)
-    return f"[{role}] {safe_text[start:end].strip()}"
+    end = begin + len(q_low)
+    if len(folded) != len(safe_text):
+        # ß 等字符可折叠为多个字符。只在长度变化时把命中区间映回原文坐标。
+        offset = 0
+        for index, char in enumerate(safe_text):
+            next_offset = offset + len(char.casefold())
+            if offset <= begin < next_offset:
+                begin = index
+            if next_offset >= end:
+                end = index + 1
+                break
+            offset = next_offset
+    return f"[{role}] {safe_text[max(0, begin - 90):end + 150].strip()}"
 
 
-def _json_escape_needle(q_raw: str) -> str:
-    """计算 JSON ensure_ascii=True 转义后的子串形式，确保预筛同时命中 UTF-8 原文与 \\uXXXX 转义 JSONL。"""
-    return json.dumps(q_raw, ensure_ascii=True)[1:-1]
-
-
-def _search_codex_fast(paths: BridgePaths, metas: list[dict[str, Any]], q_raw: str, q_low: str) -> list[dict[str, Any]]:
-    """使用单次 SQLite IN + LIKE 批量检索全部匹配项目线程，消除 20 次重复开库与全量反序列化。"""
+def _search_codex_fast(paths: BridgePaths, metas: list[dict[str, Any]], needle: LiteralQuery) -> list[dict[str, Any]]:
+    """一次打开只读会话库。以可见正文命中数限流，忽略元数据、内部消息和坏行。"""
     if not metas:
         return []
-    meta_map = {m["session_id"]: m for m in metas}
-    snippets_by_tid: dict[str, list[str]] = {tid: [] for tid in meta_map}
-    q_esc = _json_escape_needle(q_raw)
+    snippets_by_tid: dict[str, list[str]] = {meta["session_id"]: [] for meta in metas}
+    remaining = len(snippets_by_tid)
+    q_low = needle.text
 
     db_path = paths.codex_dir / "thread_history_1.sqlite"
     conn, tmp = _open_sqlite_safe(db_path)
     if conn is not None:
         try:
-            tids = list(meta_map.keys())
+            tids = list(snippets_by_tid)
             ph = ",".join("?" for _ in tids)
-            if q_esc != q_raw:
-                rows = conn.execute(
-                    f"SELECT thread_id, item_json FROM thread_items "
-                    f"WHERE thread_id IN ({ph}) AND item_type IN ('userMessage','agentMessage') "
-                    "AND (item_json LIKE ? OR item_json LIKE ?) ORDER BY created_at_ms DESC LIMIT 120",
-                    (*tids, f"%{q_raw}%", f"%{q_esc}%"),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"SELECT thread_id, item_json FROM thread_items "
-                    f"WHERE thread_id IN ({ph}) AND item_type IN ('userMessage','agentMessage') "
-                    "AND item_json LIKE ? ORDER BY created_at_ms DESC LIMIT 120",
-                    (*tids, f"%{q_raw}%"),
-                ).fetchall()
+            conn.create_function("tl_json_candidate", 1, needle.json_candidate)
+            rows = conn.execute(
+                f"SELECT thread_id, item_json FROM thread_items "
+                f"WHERE thread_id IN ({ph}) AND item_type IN ('userMessage','agentMessage') "
+                "AND tl_json_candidate(item_json) ORDER BY created_at_ms DESC",
+                tids,
+            )
             for tid, raw_json in rows:
                 bucket = snippets_by_tid.get(str(tid))
                 if bucket is None or len(bucket) >= 2:
@@ -1625,6 +1635,10 @@ def _search_codex_fast(paths: BridgePaths, metas: list[dict[str, Any]], q_raw: s
                 snip = _extract_snippet(parsed[1], q_low, parsed[0])
                 if snip:
                     bucket.append(snip)
+                    if len(bucket) == 2:
+                        remaining -= 1
+                        if not remaining:
+                            break
         except sqlite3.Error:
             pass
         finally:
@@ -1650,30 +1664,20 @@ def _search_codex_fast(paths: BridgePaths, metas: list[dict[str, Any]], q_raw: s
     return out
 
 
-def _line_might_match(ln: str, q_low: str, q_esc_low: str) -> bool:
-    ln_low = ln.casefold()
-    if q_low in ln_low:
-        return True
-    if q_esc_low != q_low and q_esc_low in ln_low:
-        return True
-    return False
-
-
 def _search_one_runtime(
     paths: BridgePaths,
     rt: str,
     workspace: Path,
     linked_workspaces: tuple[Path, ...],
-    q_raw: str,
-    q_low: str,
+    needle: LiteralQuery,
 ) -> list[dict[str, Any]]:
-    metas = list_runtime_sessions(paths, rt, workspace, linked_workspaces=linked_workspaces, limit=20)
+    metas = list_runtime_sessions(paths, rt, workspace, linked_workspaces=linked_workspaces, limit=SESSION_SEARCH_WINDOW)
     if not metas:
         return []
     if rt == "codex":
-        return _search_codex_fast(paths, metas, q_raw, q_low)
+        return _search_codex_fast(paths, metas, needle)
 
-    q_esc_low = _json_escape_needle(q_raw).casefold()
+    q_low = needle.text
     hits: list[dict[str, Any]] = []
     for meta in metas:
         title_hit = q_low in meta["title"].casefold()
@@ -1684,11 +1688,13 @@ def _search_one_runtime(
             if tf.is_file():
                 lines, _ = _read_tail_lines(tf, 512 * 1024)
                 for ln in reversed(lines):
-                    if not _line_might_match(ln, q_low, q_esc_low):
+                    if not needle.json_candidate(ln):
                         continue
                     try:
                         obj = json.loads(ln)
-                    except ValueError:
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(obj, dict):
                         continue
                     stype = obj.get("type")
                     role, text = "", ""
@@ -1707,11 +1713,13 @@ def _search_one_runtime(
             if fp.is_file():
                 lines, _ = _read_tail_lines(fp, 512 * 1024)
                 for ln in reversed(lines):
-                    if not _line_might_match(ln, q_low, q_esc_low):
+                    if not needle.json_candidate(ln):
                         continue
                     try:
                         obj = json.loads(ln)
-                    except ValueError:
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(obj, dict):
                         continue
                     if obj.get("isSidechain") is True:
                         continue
@@ -1729,11 +1737,9 @@ def _search_one_runtime(
         else:
             snap = read_runtime_session(paths, rt, meta, max_turns=12, max_chars_per_turn=800, include_artifacts=False)
             for turn in reversed(snap.turns):
-                pos = turn.text.casefold().find(q_low)
-                if pos != -1:
-                    start = max(0, pos - 90)
-                    end = min(len(turn.text), pos + len(q_low) + 150)
-                    matched_snippets.append(f"[{turn.role}] {turn.text[start:end].strip()}")
+                snip = _extract_snippet(turn.text, q_low, turn.role)
+                if snip:
+                    matched_snippets.append(snip)
                     if len(matched_snippets) >= 2:
                         break
 
@@ -1760,9 +1766,8 @@ def search_sessions(
     limit: int = 8,
 ) -> list[dict[str, Any]]:
     """按关键词并发跨全部已接入引擎（或指定引擎）极速检索同项目组历史决定。"""
-    q_raw = query.strip()
-    q_low = q_raw.casefold()
-    if not q_low:
+    needle = LiteralQuery(query)
+    if not needle.text or limit <= 0:
         return []
     custom_ids = tuple(s.id for s in load_custom_harness_specs(paths))
     all_rts = (*BUILTIN_RUNTIMES, *custom_ids)
@@ -1777,11 +1782,11 @@ def search_sessions(
     linked_tuple = tuple(linked_workspaces)
     hits: list[dict[str, Any]] = []
     if len(targets) == 1:
-        hits.extend(_search_one_runtime(paths, targets[0], workspace, linked_tuple, q_raw, q_low))
+        hits.extend(_search_one_runtime(paths, targets[0], workspace, linked_tuple, needle))
     else:
         with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
             futs = [
-                pool.submit(_search_one_runtime, paths, rt, workspace, linked_tuple, q_raw, q_low)
+                pool.submit(_search_one_runtime, paths, rt, workspace, linked_tuple, needle)
                 for rt in targets
             ]
             for fut in as_completed(futs):
@@ -1790,5 +1795,5 @@ def search_sessions(
                 except Exception:
                     continue
 
-    hits.sort(key=lambda h: h["updated_at"], reverse=True)
+    hits.sort(key=lambda h: (-h["updated_at"], h["runtime"], h["session_id"]))
     return hits[:limit]
