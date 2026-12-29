@@ -158,6 +158,24 @@ class ProcessTests(unittest.TestCase):
         ticket = svc.peer_delegate(self.ws, "edit", task_slug="hello", target_runtime="codex")
         return path, ticket["exchange_id"]
 
+    def test_human_readable_review_is_read_only_and_uses_the_same_token(self):
+        self.assertIn("没有工单", self.run_cli("review").stdout)
+        path, ex_id = self.start()
+        self.assertIn(ex_id, self.run_cli("review").stdout)
+        token = self.mcp("preview", task_slug=ex_id)[1]["review_token"]
+        for ident in (ex_id, "hello"):
+            view = self.run_cli("review", ident).stdout
+            self.assertIn(token, view)
+            self.assertIn("-before", view)
+            self.assertIn("+after", view)
+        self.assertEqual(path.read_text(), "before")
+        path.write_text("manual")
+        blocked = self.run_cli("review", ex_id).stdout
+        self.assertIn("冲突", blocked)
+        self.assertNotIn("review_token", blocked)
+        self.assertEqual(path.read_text(), "manual")
+        self.assertIn("无法查看工单", self.run_cli("review", "missing", expected=1).stderr)
+
     def test_stdio_preview_cli_apply_and_stdio_undo_across_processes(self):
         path, ex_id = self.start()
         error, result = self.mcp("preview", task_slug=ex_id)

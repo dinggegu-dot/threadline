@@ -12,6 +12,7 @@ from .config import BridgePaths, redact_secrets
 from .drivers import DriverInvocationError
 from .tools import invoke_tool, operation_failed
 from .mcp_server import main as mcp_main
+from .review_view import render_review
 from .service import BridgeService
 
 
@@ -42,6 +43,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor", help="离线检查 Git、MCP、临时账本和 macOS 隔离能力")
     doctor.add_argument("--json", action="store_true", help="输出机器可读的检查结果")
+
+    review = sub.add_parser("review", help="只读查看工单和差异",
+                            description="不指定工单时列出任务。传入 ID 或工单名可查看合入预览，不执行命令。")
+    review.add_argument("task_slug", nargs="?", help="工单名或精确 exchange_id")
+    review.add_argument("--workspace", help="目标项目目录或短别名")
+    review.add_argument("--offset", type=int, help="仅用于列表翻页")
 
     p_status = sub.add_parser("status", help="查看全部已接入软件状态、模型、别名、关联目录及最新进度")
     p_status.add_argument("--workspace", help="目标项目目录或已注册短别名")
@@ -250,14 +257,19 @@ def main(argv: list[str] | None = None) -> int:
             return mcp_main(["--runtime", runtime] + (["--state-dir", state] if state else []))
 
         service = BridgeService(host_runtime=runtime, paths=BridgePaths.detect(ledger_dir=state))
-        payload = invoke_tool(service, COMMANDS[cmd], {k: v for k, v in args.items() if v is not None})
+        public = {k: v for k, v in args.items() if v is not None}
+        if cmd == "review":
+            public["action"] = "preview" if "task_slug" in public else "list"
+            print(render_review(invoke_tool(service, "peer_apply", public)))
+            return 0
+        payload = invoke_tool(service, COMMANDS[cmd], public)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 1 if operation_failed(payload) else 0
     except (KeyError, ValueError, TypeError, RuntimeError, OSError, OverflowError,
             sqlite3.Error, subprocess.SubprocessError) as exc:
         code = exc.code if isinstance(exc, DriverInvocationError) else type(exc).__name__
         error = {"error": code, "message": redact_secrets(str(exc))[0]}
-        print(json.dumps(error, ensure_ascii=False), file=sys.stderr)
+        print(render_review(error) if cmd == "review" else json.dumps(error, ensure_ascii=False), file=sys.stderr)
         return 1
 
 
