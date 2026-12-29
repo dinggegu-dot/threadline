@@ -25,169 +25,20 @@ import uuid
 
 from .config import SAFE_ALIAS_RE, canonical_project_key, fast_git_root
 from .history_match import LiteralQuery, ascii_fold_suffices
+from .ledger_schema import (
+    BUSY_SECONDS, DELEGATION_ORDER, DELEGATION_SQL, GLOBAL_PROJECT_KEY,
+    initialize_schema, normalize_pin_slug, safe_project_key,
+)
 
 
-GLOBAL_PROJECT_KEY = "__global__"
 VALID_PIN_CATEGORIES = ("constraint", "decision", "milestone", "note")
 VALID_SCOPES = ("project", "global")
-_BUSY_SECONDS = 5
-
-# 部分索引与查询使用同一条件，工单元数据查询无需读取大段模型响应。
-_DELEGATION_SQL = "kind IN ('delegate', 'iterate', 'try_worktree', 'elevate') AND worktree_path != ''"
-_DELEGATION_ORDER = "created_at DESC, round_index DESC, id DESC"
 _DELEGATION_COLUMNS = "id, workspace, project_key, worktree_path, status, task_slug, round_index, undo_bundle_path"
 _CLOSED_DELEGATION_STATUSES = {"applied", "discarded", "undone"}
-
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS exchanges (
-    id TEXT PRIMARY KEY,
-    created_at REAL NOT NULL,
-    created_iso TEXT NOT NULL,
-    workspace TEXT NOT NULL,
-    project_key TEXT NOT NULL DEFAULT '',
-    kind TEXT NOT NULL,
-    source_runtime TEXT NOT NULL,
-    target_runtime TEXT NOT NULL,
-    target_model TEXT NOT NULL DEFAULT '',
-    target_session_id TEXT NOT NULL DEFAULT '',
-    sandbox_mode TEXT NOT NULL DEFAULT 'read-only',
-    task TEXT NOT NULL,
-    dissatisfaction TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL DEFAULT '',
-    response_json TEXT NOT NULL,
-    evidence_json TEXT NOT NULL DEFAULT '[]',
-    worktree_path TEXT NOT NULL DEFAULT '',
-    worktree_digest TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'ok',
-    parent_exchange_id TEXT NOT NULL DEFAULT '',
-    round_index INTEGER NOT NULL DEFAULT 1,
-    resumed_from_session TEXT NOT NULL DEFAULT '',
-    snapshot_json TEXT NOT NULL DEFAULT '{}'
-);
-CREATE INDEX IF NOT EXISTS idx_exchanges_ws_time ON exchanges(workspace, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS project_pins (
-    id TEXT PRIMARY KEY,
-    created_at REAL NOT NULL,
-    created_iso TEXT NOT NULL,
-    workspace TEXT NOT NULL,
-    project_key TEXT NOT NULL DEFAULT '',
-    scope TEXT NOT NULL DEFAULT 'project',
-    slug TEXT NOT NULL DEFAULT '',
-    category TEXT NOT NULL DEFAULT 'decision',
-    title TEXT NOT NULL,
-    content TEXT NOT NULL,
-    author_runtime TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1,
-    updated_at REAL NOT NULL DEFAULT 0,
-    expires_at REAL NOT NULL DEFAULT 0,
-    supersedes_id TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_pins_ws_active ON project_pins(workspace, active, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS inbox_messages (
-    id TEXT PRIMARY KEY,
-    created_at REAL NOT NULL,
-    created_iso TEXT NOT NULL,
-    workspace TEXT NOT NULL,
-    project_key TEXT NOT NULL DEFAULT '',
-    scope TEXT NOT NULL DEFAULT 'project',
-    from_runtime TEXT NOT NULL,
-    to_runtime TEXT NOT NULL,
-    subject TEXT NOT NULL DEFAULT '',
-    body TEXT NOT NULL,
-    related_exchange_id TEXT NOT NULL DEFAULT '',
-    read_by_json TEXT NOT NULL DEFAULT '[]'
-);
-CREATE INDEX IF NOT EXISTS idx_inbox_ws_time ON inbox_messages(workspace, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS workspace_links (
-    ws_a TEXT NOT NULL,
-    ws_b TEXT NOT NULL,
-    created_at REAL NOT NULL,
-    note TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (ws_a, ws_b)
-);
-
-CREATE TABLE IF NOT EXISTS project_aliases (
-    alias TEXT PRIMARY KEY,
-    workspace TEXT NOT NULL,
-    note TEXT NOT NULL DEFAULT '',
-    updated_at REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS async_jobs (
-    id TEXT PRIMARY KEY,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    created_iso TEXT NOT NULL,
-    workspace TEXT NOT NULL,
-    project_key TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    source_runtime TEXT NOT NULL,
-    target_runtime TEXT NOT NULL,
-    status TEXT NOT NULL,
-    task TEXT NOT NULL,
-    result_exchange_id TEXT NOT NULL DEFAULT '',
-    result_json TEXT NOT NULL DEFAULT '{}',
-    error_json TEXT NOT NULL DEFAULT '{}',
-    duration_ms INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_jobs_proj_time ON async_jobs(project_key, created_at DESC);
-"""
-
-_EXCHANGE_MIGRATIONS: tuple[tuple[str, str], ...] = (
-    ("parent_exchange_id", "TEXT NOT NULL DEFAULT ''"),
-    ("round_index", "INTEGER NOT NULL DEFAULT 1"),
-    ("resumed_from_session", "TEXT NOT NULL DEFAULT ''"),
-    ("project_key", "TEXT NOT NULL DEFAULT ''"),
-    ("snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
-    ("task_slug", "TEXT NOT NULL DEFAULT ''"),
-    ("spec_json", "TEXT NOT NULL DEFAULT '{}'"),
-    ("verify_json", "TEXT NOT NULL DEFAULT '{}'"),
-    ("undo_bundle_path", "TEXT NOT NULL DEFAULT ''"),
-    ("auto_fix_used", "INTEGER NOT NULL DEFAULT 0"),
-    ("response_ascii_fold", "INTEGER NOT NULL DEFAULT 0"),
-)
-
-_JOB_MIGRATIONS: tuple[tuple[str, str], ...] = (
-    ("worker_pid", "INTEGER NOT NULL DEFAULT 0"),
-    ("stage", "TEXT NOT NULL DEFAULT ''"),
-    ("task_slug", "TEXT NOT NULL DEFAULT ''"),
-    ("run_log_path", "TEXT NOT NULL DEFAULT ''"),
-)
-
-_PIN_MIGRATIONS: tuple[tuple[str, str], ...] = (
-    ("project_key", "TEXT NOT NULL DEFAULT ''"),
-    ("scope", "TEXT NOT NULL DEFAULT 'project'"),
-    ("slug", "TEXT NOT NULL DEFAULT ''"),
-    ("updated_at", "REAL NOT NULL DEFAULT 0"),
-    ("expires_at", "REAL NOT NULL DEFAULT 0"),
-    ("supersedes_id", "TEXT NOT NULL DEFAULT ''"),
-)
-
-_INBOX_MIGRATIONS: tuple[tuple[str, str], ...] = (
-    ("project_key", "TEXT NOT NULL DEFAULT ''"),
-    ("scope", "TEXT NOT NULL DEFAULT 'project'"),
-)
 
 
 def _iso_now(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
-
-
-def _normalize_pin_slug(raw: str) -> str:
-    cleaned = re.sub(r"\s+", " ", str(raw or "").strip().casefold())
-    return cleaned[:160]
-
-
-def _safe_project_key(raw_ws: str, scope: str = "project") -> str:
-    if scope == "global":
-        return GLOBAL_PROJECT_KEY
-    try:
-        return canonical_project_key(Path(raw_ws))
-    except (OSError, ValueError, RuntimeError):
-        return str(raw_ws)
 
 
 def _same_canonical_project(path_a: Path, path_b: Path) -> bool:
@@ -279,80 +130,14 @@ class BridgeLedger:
 
     def _connect(self) -> sqlite3.Connection:
         self._ensure_private_permissions()
-        conn = sqlite3.connect(str(self.db_path), timeout=_BUSY_SECONDS)
+        conn = sqlite3.connect(str(self.db_path), timeout=BUSY_SECONDS)
         conn.row_factory = sqlite3.Row
         return conn
-
-    @staticmethod
-    def _enable_wal(conn: sqlite3.Connection) -> None:
-        # 从普通日志切换为 WAL 需要独占锁，多个首次连接之间的锁升级可能直接失败。
-        deadline = time.monotonic() + _BUSY_SECONDS
-        pause = 0.005
-        while True:
-            try:
-                conn.execute("PRAGMA journal_mode=WAL").fetchone()
-                return
-            except sqlite3.OperationalError as exc:
-                remaining = deadline - time.monotonic()
-                if str(exc) != "database is locked" or remaining <= 0:
-                    raise
-                time.sleep(min(remaining, pause))
-                pause = min(0.1, pause * 2)
-
-    def _migrate_table(self, conn: sqlite3.Connection, table: str, migrations: tuple[tuple[str, str], ...]) -> None:
-        existing_cols = {
-            str(r["name"])
-            for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
-        }
-        for col_name, col_def in migrations:
-            if col_name not in existing_cols:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
     def _init_db(self) -> None:
         conn = self._connect()
         try:
-            self._enable_wal(conn)
-            conn.execute("PRAGMA synchronous=NORMAL")
-            # 在检查旧列之前持有 SQLite 写锁。多宿主首次同时启动时，后到者需看到前一次完整迁移。
-            conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_SQL)
-            self._migrate_table(conn, "exchanges", _EXCHANGE_MIGRATIONS)
-            self._migrate_table(conn, "project_pins", _PIN_MIGRATIONS)
-            self._migrate_table(conn, "inbox_messages", _INBOX_MIGRATIONS)
-            self._migrate_table(conn, "async_jobs", _JOB_MIGRATIONS)
-
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_exchanges_proj_time ON exchanges(project_key, created_at DESC)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_exchanges_proj_slug ON exchanges(project_key, task_slug, created_at DESC)")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_delegation_time ON exchanges("
-                f"project_key, {_DELEGATION_ORDER}, worktree_path, workspace, status, task_slug, undo_bundle_path)"
-                f" WHERE {_DELEGATION_SQL}"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_delegation_path ON exchanges("
-                f"project_key, worktree_path, {_DELEGATION_ORDER}, workspace, status, undo_bundle_path)"
-                f" WHERE {_DELEGATION_SQL}"
-            )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_pins_proj_active ON project_pins(project_key, active, created_at DESC)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_pins_proj_slug ON project_pins(project_key, slug, active)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_proj_time ON inbox_messages(project_key, created_at DESC)")
-
-            # 无损回填既有 v2/v3 记录的 project_key 与 slug
-            for tbl in ("exchanges", "project_pins", "inbox_messages"):
-                missing = conn.execute(f"SELECT id, workspace FROM {tbl} WHERE project_key = ''").fetchall()
-                if missing:
-                    updates = [(_safe_project_key(str(r["workspace"])), str(r["id"])) for r in missing]
-                    conn.executemany(f"UPDATE {tbl} SET project_key = ? WHERE id = ?", updates)
-            missing_slugs = conn.execute("SELECT id, title FROM project_pins WHERE slug = ''").fetchall()
-            if missing_slugs:
-                conn.executemany(
-                    "UPDATE project_pins SET slug = ? WHERE id = ?",
-                    [(_normalize_pin_slug(str(r["title"])), str(r["id"])) for r in missing_slugs],
-                )
-
-            conn.commit()
-        except sqlite3.Error:
-            conn.rollback()
-            raise
+            initialize_schema(conn)
         finally:
             conn.close()
         self._ensure_private_permissions()
@@ -482,7 +267,7 @@ class BridgeLedger:
         try:
             rows = conn.execute(
                 "SELECT project_key, worktree_path, status, workspace FROM exchanges INDEXED BY idx_delegation_path "
-                f"WHERE {_DELEGATION_SQL} ORDER BY project_key, worktree_path, {_DELEGATION_ORDER}"
+                f"WHERE {DELEGATION_SQL} ORDER BY project_key, worktree_path, {DELEGATION_ORDER}"
             )
             active_paths: set[str] = set()
             previous = None
@@ -496,7 +281,7 @@ class BridgeLedger:
                 # 历史项目键可能失准。未授权的异项目行不能让 GC 把仍在用的沙箱视作已结单。
                 raw_workspace = row["workspace"]
                 if raw_workspace not in workspace_projects:
-                    workspace_projects[raw_workspace] = _safe_project_key(raw_workspace) if raw_workspace else ""
+                    workspace_projects[raw_workspace] = safe_project_key(raw_workspace) if raw_workspace else ""
                 project = workspace_projects[raw_workspace]
                 if project not in seen_projects:
                     seen_projects.add(project)
@@ -523,7 +308,7 @@ class BridgeLedger:
             if task_slug and project_key:
                 conn.execute(
                     "UPDATE exchanges SET status = ? WHERE project_key = ? AND task_slug = ? "
-                    f"AND {_DELEGATION_SQL} AND worktree_path = (SELECT worktree_path FROM exchanges WHERE id = ?) "
+                    f"AND {DELEGATION_SQL} AND worktree_path = (SELECT worktree_path FROM exchanges WHERE id = ?) "
                     "AND status NOT IN ('applied', 'discarded', 'undone')",
                     (status, project_key, task_slug, exchange_id),
                 )
@@ -636,7 +421,7 @@ class BridgeLedger:
         placeholders = ",".join("?" for _ in project_keys)
         rows = conn.execute(
             f"SELECT {_DELEGATION_COLUMNS} FROM exchanges INDEXED BY idx_delegation_time "
-            f"WHERE {_DELEGATION_SQL} AND project_key IN ({placeholders}) ORDER BY {_DELEGATION_ORDER}",
+            f"WHERE {DELEGATION_SQL} AND project_key IN ({placeholders}) ORDER BY {DELEGATION_ORDER}",
             project_keys,
         )
         seen: set[tuple[str, str]] = set()
@@ -753,7 +538,7 @@ class BridgeLedger:
             if re.fullmatch(r"ex-[0-9a-f]{12}", ident):
                 exact = conn.execute(
                     "SELECT project_key, workspace, worktree_path FROM exchanges "
-                    f"WHERE id = ? AND {_DELEGATION_SQL}",
+                    f"WHERE id = ? AND {DELEGATION_SQL}",
                     (ident,),
                 ).fetchone()
                 if (exact is None or exact["project_key"] not in project_keys
@@ -761,7 +546,7 @@ class BridgeLedger:
                     raise ValueError(f"未找到本项目组的工单：{ident}")
                 rows = conn.execute(
                     "SELECT id, workspace, status, undo_bundle_path FROM exchanges INDEXED BY idx_delegation_path "
-                    f"WHERE {_DELEGATION_SQL} AND project_key = ? AND worktree_path = ? ORDER BY {_DELEGATION_ORDER}",
+                    f"WHERE {DELEGATION_SQL} AND project_key = ? AND worktree_path = ? ORDER BY {DELEGATION_ORDER}",
                     (exact["project_key"], exact["worktree_path"]),
                 )
                 for row in rows:
@@ -898,7 +683,7 @@ class BridgeLedger:
             "created_iso": r["created_iso"],
             "workspace": r["workspace"],
             "scope": r["scope"] if "scope" in keys else "project",
-            "slug": r["slug"] if "slug" in keys else _normalize_pin_slug(str(r["title"])),
+            "slug": r["slug"] if "slug" in keys else normalize_pin_slug(str(r["title"])),
             "category": r["category"],
             "title": r["title"],
             "content": r["content"],
@@ -930,7 +715,7 @@ class BridgeLedger:
         ws_resolved = workspace.resolve()
         ws_str = str(ws_resolved)
         proj_key = GLOBAL_PROJECT_KEY if norm_scope == "global" else canonical_project_key(ws_resolved)
-        slug = _normalize_pin_slug(key or title)
+        slug = normalize_pin_slug(key or title)
         expires_at = (ts + float(ttl_hours) * 3600.0) if ttl_hours and ttl_hours > 0 else 0.0
         conn = self._connect()
         try:
@@ -1012,7 +797,7 @@ class BridgeLedger:
         """按 (project_key/scope, slug) 幂等覆盖更新置顶记忆，自动归档同键旧记录并留存 supersedes_id 审计链。"""
         cat = category if category in VALID_PIN_CATEGORIES else "decision"
         norm_scope = scope if scope in VALID_SCOPES else "project"
-        slug = _normalize_pin_slug(key or title)
+        slug = normalize_pin_slug(key or title)
         ws_resolved = workspace.resolve()
         ws_str = str(ws_resolved)
         proj_key = GLOBAL_PROJECT_KEY if norm_scope == "global" else canonical_project_key(ws_resolved)
