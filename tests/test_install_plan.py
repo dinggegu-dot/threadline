@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import install_files, install_local_mcp
-from threadline import file_metadata
+from threadline import atomic_publish, file_metadata
 
 
 class InstallPlanTest(unittest.TestCase):
@@ -196,7 +196,7 @@ class InstallPlanTest(unittest.TestCase):
                 subprocess.run(command + [str(target)], check=True)
                 metadata = subprocess.check_output(check + [str(target)])
                 original = self.tree()
-                with patch.object(install_files.os, "replace", side_effect=OSError("injected late failure")) as write:
+                with patch.object(atomic_publish, "exchange", side_effect=OSError("injected late failure")) as write:
                     for dry_run in (True, False):
                         with self.assertRaisesRegex(ValueError, f"无法安全保留文件元数据.*{tag}"):
                             install_local_mcp.install_all(home=self.home, dry_run=dry_run)
@@ -348,18 +348,18 @@ class InstallPlanTest(unittest.TestCase):
         self.write("selected/.codex/AGENTS.md", "# Keep my original notes\n")
         home = self.home / "selected"
         moved = self.home / "moved"
-        real_replace = os.replace
+        real_exchange = atomic_publish.exchange
         switched = False
 
-        def move_after_first_publish(src, dst, **kwargs):
+        def move_after_first_publish(parent, src, dst):
             nonlocal switched
-            real_replace(src, dst, **kwargs)
+            real_exchange(parent, src, dst)
             if dst == "config.toml" and not switched:
                 switched = True
                 home.rename(moved)
                 self.write("selected/.codex/config.toml", "replacement = true\n")
 
-        with patch.object(install_files.os, "replace", side_effect=move_after_first_publish):
+        with patch.object(atomic_publish, "exchange", side_effect=move_after_first_publish):
             with self.assertRaisesRegex(RuntimeError, "已恢复.*HOME 路径已变化"):
                 install_local_mcp.install_all(home=home, hosts=["codex"])
         self.assertTrue(switched)
@@ -427,15 +427,15 @@ class InstallPlanTest(unittest.TestCase):
         old_backup = self.write(".codex/config.toml.backup-threadline-20260101-010101", "old")
         self.write(".codex/AGENTS.md", "# Existing user rules\n")
         (self.home / ".gemini").mkdir()
-        original_replace = os.replace
+        original_exchange = atomic_publish.exchange
         before = self.tree()
 
-        def fail_late(src, dst, **kwargs):
+        def fail_late(parent, src, dst):
             if dst == "AGENTS.md":
                 raise OSError("injected failure")
-            return original_replace(src, dst, **kwargs)
+            return original_exchange(parent, src, dst)
 
-        with patch.object(install_files.os, "replace", side_effect=fail_late):
+        with patch.object(atomic_publish, "exchange", side_effect=fail_late):
             with self.assertRaisesRegex(RuntimeError, "已恢复"):
                 install_local_mcp.install_all(home=self.home)
         self.assertEqual({p: data for p, (data, _) in before.items()},
@@ -447,15 +447,15 @@ class InstallPlanTest(unittest.TestCase):
     def test_concurrent_change_is_not_rolled_back_and_backup_is_retained(self):
         cfg = self.write(".codex/config.toml", "x = true\n")
         self.write(".codex/AGENTS.md", "# Existing user rules\n")
-        original_replace = os.replace
+        original_exchange = atomic_publish.exchange
 
-        def fail_late(src, dst, **kwargs):
+        def fail_late(parent, src, dst):
             if dst == "AGENTS.md":
                 cfg.write_text("# concurrent user change\n")
                 raise OSError("injected failure")
-            return original_replace(src, dst, **kwargs)
+            return original_exchange(parent, src, dst)
 
-        with patch.object(install_files.os, "replace", side_effect=fail_late):
+        with patch.object(atomic_publish, "exchange", side_effect=fail_late):
             with self.assertRaisesRegex(RuntimeError, "需检查.*备份"):
                 install_local_mcp.install_all(home=self.home, hosts=["codex"])
         self.assertEqual(cfg.read_text(), "# concurrent user change\n")
@@ -475,6 +475,85 @@ class InstallPlanTest(unittest.TestCase):
         after = self.tree()
         install_local_mcp.install_all(home=self.home, hosts=["codex"])
         self.assertEqual(after, self.tree())
+
+
+    def test_install_keeps_the_save_at_the_exchange_boundary(self):
+        for replaces_inode in (False, True):
+            with self.subTest(replaces_inode=replaces_inode):
+                cfg = self.write(".codex/config.toml", "owner = true\n")
+                real = atomic_publish.exchange
+                changed_inode = None
+
+                def late_edit(parent, src, dst):
+                    nonlocal changed_inode
+                    if dst == cfg.name and changed_inode is None:
+                        if replaces_inode:
+                            # 即使内容相同，用户用原子保存带来的新 inode 也应保留。
+                            new = cfg.with_name("editor-tmp")
+                            new.write_text(cfg.read_text())
+                            os.replace(new, cfg)
+                        else:
+                            cfg.write_text("owner_late = true\n")
+                        changed_inode = cfg.stat().st_ino
+                    return real(parent, src, dst)
+
+                with patch.object(atomic_publish, "exchange", side_effect=late_edit):
+                    with self.assertRaisesRegex(RuntimeError, "并发改动"):
+                        install_local_mcp.install_all(home=self.home, hosts=["codex"])
+                self.assertEqual(cfg.stat().st_ino, changed_inode)
+                expected = "owner = true\n" if replaces_inode else "owner_late = true\n"
+                self.assertEqual(cfg.read_text(), expected)
+                self.assertFalse(list(cfg.parent.glob(".threadline-install-*")))
+
+    def test_rollback_does_not_remove_a_new_configuration_edited_at_deletion(self):
+        self.write(".codex/AGENTS.md", "# Existing note\n")
+        (self.home / ".gemini").mkdir()
+        cfg = self.home / ".gemini/config/mcp_config.json"
+        real_exchange = atomic_publish.exchange
+        real_move = atomic_publish.move_exclusive
+
+        def fail_late(parent, src, dst):
+            if dst == "AGENTS.md":
+                raise OSError("synthetic second host failed")
+            return real_exchange(parent, src, dst)
+
+        def save_before_delete(parent, src, dst):
+            if src == cfg.name and dst.startswith(".tl-write-"):
+                cfg.write_text('{"late_owner":true}\n')
+            return real_move(parent, src, dst)
+
+        with patch.object(atomic_publish, "exchange", side_effect=fail_late), \
+                patch.object(atomic_publish, "move_exclusive", side_effect=save_before_delete):
+            with self.assertRaisesRegex(RuntimeError, "需检查"):
+                install_local_mcp.install_all(home=self.home, hosts=["antigravity", "codex"])
+        self.assertEqual(cfg.read_text(), '{"late_owner":true}\n')
+        self.assertFalse(list(cfg.parent.glob(".tl-write-*")))
+
+    def test_unresolved_exchange_preserves_the_recovery_backup_and_displaced_edit(self):
+        cfg = self.write(".codex/config.toml", "owner = true\n")
+        real = atomic_publish.exchange
+        private_stage = None
+
+        def edit_both(parent, src, dst):
+            nonlocal private_stage
+            real(parent, src, dst)
+            if dst == cfg.name and private_stage is None:
+                private_stage = cfg.parent / src
+                cfg.write_text("last_save = true\n")
+                private_stage.write_text("displaced_save = true\n")
+
+        with patch.object(atomic_publish, "exchange", side_effect=edit_both):
+            with self.assertRaisesRegex(RuntimeError, "需检查.*原件备份"):
+                install_local_mcp.install_all(home=self.home, hosts=["codex"])
+        self.assertEqual(cfg.read_text(), "last_save = true\n")
+        self.assertEqual(private_stage.read_text(), "displaced_save = true\n")
+        recoveries = list(cfg.parent.glob("config.toml.backup-threadline-*.recovery"))
+        self.assertEqual(len(recoveries), 1)
+        recovery = recoveries[0]
+        self.assertEqual(recovery.read_text(), "owner = true\n")
+        install_local_mcp.install_all(home=self.home, hosts=["codex"])
+        self.assertEqual(recovery.read_text(), "owner = true\n")
+        self.assertEqual(private_stage.read_text(), "displaced_save = true\n")
 
 
 if __name__ == "__main__":

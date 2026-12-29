@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime
 import fcntl
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -11,7 +12,9 @@ import stat
 from typing import NamedTuple
 import uuid
 
+from threadline import atomic_publish
 from threadline.file_metadata import metadata_restrictions, open_regular_fd
+from threadline.file_transaction import RecoveryRequired, delete_checked_file, finish_file_exchange
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -159,6 +162,16 @@ def _match(parent: int, name: str, expected: Snapshot | None) -> None:
         raise ValueError(f"文件在落盘前已变化：{name}")
 
 
+def _checked_before(parent: int, name: str, expected: Snapshot | None) -> os.stat_result | None:
+    _match(parent, name, expected)
+    if expected is None:
+        return None
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if _identity(info) != expected.identity:
+        raise ValueError(f"文件在落盘前已变化：{name}")
+    return info
+
+
 def _write(root: int, parts: tuple[str, ...], data: bytes | None,
            expected: Snapshot | None, mode: int, created: dict, parents: dict, *,
            home: Path | None = None) -> Snapshot | None:
@@ -166,13 +179,24 @@ def _write(root: int, parts: tuple[str, ...], data: bytes | None,
         check_home(root, home)
     name = parts[-1]
     with _directory(root, parts[:-1], created, parents) as parent:
+        def recheck_parent() -> None:
+            # 回滚必须使用已持有的原始 HOME，不能切换到同名的新目录。
+            _recheck_parent(root, parts, parent)
+
+        directory = atomic_publish.directory_path(parent, (home or Path("/")).joinpath(*parts[:-1]))
+        destination = directory / name
         _match(parent, name, expected)
         if data is None:
-            _recheck_parent(root, parts, parent)
-            os.unlink(name, dir_fd=parent)
+            if expected is not None:
+                before = _checked_before(parent, name, expected)
+                delete_checked_file(parent, destination, sha256(expected.data).hexdigest(),
+                                    expected.mode, before=before, recheck_parent=recheck_parent)
             return None
+
         tmp = f".threadline-install-{uuid.uuid4().hex}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+        original_inode = _directory_identity(fd)
+        staged = None
         temp_exists = True
         try:
             def checked_staging(fd: int) -> os.stat_result:
@@ -192,40 +216,41 @@ def _write(root: int, parts: tuple[str, ...], data: bytes | None,
                 os.fsync(stream.fileno())
                 if home is not None:
                     check_home(root, home)
-                _recheck_parent(root, parts, parent)
-                _match(parent, name, expected)
+                recheck_parent()
+                before = _checked_before(parent, name, expected)
                 if _identity(os.stat(tmp, dir_fd=parent, follow_symlinks=False)) != _identity(staged):
                     raise ValueError(f"安装暂存文件在发布前已变化：{'/'.join(parts)}")
+
                 if expected is None:
-                    # link 原子发布新文件，并在并发创建同名文件时失败。
-                    os.link(tmp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-                    try:
-                        os.unlink(tmp, dir_fd=parent)
-                    except OSError:
-                        # 若临时硬链接清理失败，撤掉刚发布且仍属本次的文件。
-                        published = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                        same_file = (published.st_dev, published.st_ino) == (staged.st_dev, staged.st_ino)
-                        untouched = (published.st_mode, published.st_mtime_ns) == (staged.st_mode, staged.st_mtime_ns)
-                        if same_file and untouched and published.st_nlink == 2:
-                            os.unlink(name, dir_fd=parent)
-                        else:
-                            raise RuntimeError(f"文件已发布但清理需人工检查：{'/'.join(parts)}")
-                        raise
+                    atomic_publish.move_exclusive(parent, tmp, name)
+                    temp_exists = False
+                    installed = os.fstat(stream.fileno())
                 else:
-                    os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
-                temp_exists = False
-                return Snapshot(data, mode, _identity(os.fstat(stream.fileno())), ())
+                    atomic_publish.exchange(parent, tmp, name)
+                    temp_exists = False  # 从此刻起暂存路径可能保存用户原件。
+                    installed = finish_file_exchange(
+                        parent, destination, directory / tmp, before, staged,
+                        sha256(expected.data).hexdigest(), expected.mode, sha256(data).hexdigest(), mode,
+                        recheck_parent=recheck_parent,
+                    )
+                return Snapshot(data, mode, _identity(installed), ())
         finally:
             if temp_exists:
                 try:
+                    current = os.stat(tmp, dir_fd=parent, follow_symlinks=False)
+                    if (current.st_dev, current.st_ino) != original_inode or (
+                        staged is not None and current.st_ctime_ns != staged.st_ctime_ns
+                    ):
+                        raise RecoveryRequired(f"安装暂存文件已变化，已保留供人工核对：{directory / tmp}")
                     os.unlink(tmp, dir_fd=parent)
                 except FileNotFoundError:
                     pass
                 except OSError as exc:
-                    raise OSError(f"清理安装临时文件失败：{'/'.join(parts[:-1] + (tmp,))}") from exc
+                    raise RecoveryRequired(f"安装暂存文件清理失败，请核对：{directory / tmp}") from exc
 
 
-def _prune_backups(parent: int, name: str, keep: str | None) -> None:
+def _prune_backups(parent: int, directory: Path, name: str, keep: str | None,
+                   recheck_parent) -> None:
     pattern = re.compile(re.escape(name) + r"\.backup-threadline-\d{8}-\d{6}(?:-\d{6})?")
     backups = []
     for candidate in os.listdir(parent):
@@ -236,7 +261,11 @@ def _prune_backups(parent: int, name: str, keep: str | None) -> None:
     keep = keep or max(backups, default=None)
     for candidate in backups:
         if candidate != keep:
-            os.unlink(candidate, dir_fd=parent)
+            expected = _snapshot(parent, candidate)
+            if expected is not None:
+                before = _checked_before(parent, candidate, expected)
+                delete_checked_file(parent, directory / candidate, sha256(expected.data).hexdigest(),
+                                    expected.mode, before=before, recheck_parent=recheck_parent)
 
 
 def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
@@ -247,9 +276,19 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
                 or snapshot(root, edit.parts) != edit.original):
             raise ValueError(f"提交前文件已变化：{home.joinpath(*edit.parts)}")
     changes = [edit for edit in edits if edit.action != "unchanged"]
+    volumes: set[int] = set()
+    for edit in changes:
+        existing_parent = max((parts for parts, identity in edit.parents.items() if identity is not None),
+                              key=len, default=())
+        with _directory(root, existing_parent, expected=edit.parents) as parent:
+            device, _ = _directory_identity(parent)
+            if device not in volumes:
+                atomic_publish.verify_volume(parent, home.joinpath(*existing_parent))
+                volumes.add(device)
     created = {}
     backups = {}
     applied = []
+    in_flight = None
     try:
         for edit in changes:
             if edit.original is not None:
@@ -259,8 +298,10 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
                 backups[edit.parts] = (parts, saved, edit.parents)
         for edit in changes:
             mode = edit.original.mode if edit.original is not None else 0o600
+            in_flight = edit.parts
             installed = _write(root, edit.parts, edit.data, edit.original, mode, created, edit.parents, home=home)
             applied.append((edit, installed))
+            in_flight = None
         for edit, installed in applied:
             with _directory(root, edit.parts[:-1], expected={
                 part: created.get(part, identity) for part, identity in edit.parents.items()
@@ -272,13 +313,22 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
     except BaseException as exc:
         failures = []
         retained = set()
+        if isinstance(exc, RecoveryRequired):
+            failures.append(str(exc))
+            if in_flight is not None:
+                retained.add(in_flight)
+                backup = backups.get(in_flight)
+                if backup:
+                    failures.append(f"原件备份 {home.joinpath(*backup[0])}")
         for edit, installed in reversed(applied):
             original = edit.original
             try:
                 _write(root, edit.parts, original.data if original else None, installed,
                        original.mode if original else 0o600, created, edit.parents)
-            except Exception:
+            except Exception as restore:
                 retained.add(edit.parts)
+                if isinstance(restore, RecoveryRequired):
+                    failures.append(str(restore))
                 backup = backups.get(edit.parts)
                 recovery = f"（备份 {home.joinpath(*backup[0])}）" if backup else ""
                 failures.append(str(home.joinpath(*edit.parts)) + recovery)
@@ -286,8 +336,9 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
             if target not in retained:
                 try:
                     _write(root, parts, None, saved, 0o600, created, parents)
-                except Exception:
-                    failures.append(str(home.joinpath(*parts)))
+                except Exception as cleanup:
+                    failures.append(str(cleanup) if isinstance(cleanup, RecoveryRequired)
+                                    else str(home.joinpath(*parts)))
         for parts, identity in reversed(list(created.items())):
             try:
                 with _directory(root, parts[:-1]) as directory:
@@ -316,13 +367,13 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
                     keep = recovery.removesuffix(".recovery")
                     try:
                         _match(parent, recovery, saved)
-                        os.link(recovery, keep, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-                        os.unlink(recovery, dir_fd=parent)
+                        atomic_publish.move_exclusive(parent, recovery, keep)
                     except (OSError, ValueError) as exc:
                         warnings.append(f"安装完成，原件备份需检查：{home.joinpath(*parts)}（{exc}）")
                         continue
-                _prune_backups(parent, edit.parts[-1], keep)
-        except (OSError, ValueError) as exc:
+                _prune_backups(parent, home.joinpath(*edit.parts[:-1]), edit.parts[-1], keep,
+                               lambda: _recheck_parent(root, edit.parts, parent))
+        except (OSError, ValueError, RecoveryRequired) as exc:
             warnings.append(f"备份清理失败：{home.joinpath(*edit.parts)}（{exc}）")
     check_home(root, home)
     return stamp, warnings

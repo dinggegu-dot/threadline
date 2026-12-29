@@ -122,18 +122,22 @@ def _unresolved_move(parent: int, dst: Path, displaced: Path) -> RecoveryRequire
     )
 
 
-def _finish_exchange(parent: int, dst: Path, displaced: Path,
-                     before: os.stat_result, outgoing: os.stat_result,
-                     expected: str, expected_mode: int | None, incoming: str, mode: int) -> None:
+def finish_file_exchange(parent: int, dst: Path, displaced: Path,
+                         before: os.stat_result, outgoing: os.stat_result,
+                         expected: str, expected_mode: int | None, incoming: str, mode: int,
+                         *, recheck_parent: Callable[[], None] | None = None) -> os.stat_result:
+    """核对已交换的两个 inode，遇到并发改动时还原或保留双方。"""
+    check_parent = recheck_parent or (lambda: _recheck_parent(parent, dst))
     try:
         old = _verified_move(parent, displaced, expected, expected_mode, before)
-        _verified_move(parent, dst, incoming, mode, outgoing)
-        _recheck_parent(parent, dst)
+        installed = _verified_move(parent, dst, incoming, mode, outgoing)
+        check_parent()
         _remove_verified(parent, displaced.name, old)
+        return installed
     except BaseException as exc:
         # 如果目标也在交换后发生变化，保存两边。不能用补偿覆盖后来的编辑。
         try:
-            _recheck_parent(parent, dst)
+            check_parent()
             _verified_move(parent, dst, incoming, mode, outgoing)
             atomic_publish.exchange(parent, displaced.name, dst.name)
             staged = _verified_move(parent, displaced, incoming, mode, outgoing)
@@ -145,9 +149,14 @@ def _finish_exchange(parent: int, dst: Path, displaced: Path,
         raise ValueError(f"落盘时发现并发改动，已保留原路径上的较新版本：{dst}") from exc
 
 
-def _delete_existing(parent: int, dst: Path, expected: str, mode: int | None) -> None:
-    _recheck_parent(parent, dst)
-    before = _validate_destination(parent, dst, expected, mode)
+def delete_checked_file(parent: int, dst: Path, expected: str, mode: int | None, *,
+                        before: os.stat_result | None = None,
+                        recheck_parent: Callable[[], None] | None = None) -> None:
+    """先排他移开目标再核对，拒绝删除实际移入的并发修改。"""
+    check_parent = recheck_parent or (lambda: _recheck_parent(parent, dst))
+    check_parent()
+    if before is None:
+        before = _validate_destination(parent, dst, expected, mode)
     displaced = dst.with_name(".tl-write-" + uuid.uuid4().hex)
     moved = False
     try:
@@ -155,7 +164,7 @@ def _delete_existing(parent: int, dst: Path, expected: str, mode: int | None) ->
         moved = True
         old = _verified_move(parent, displaced, expected, mode, before)
         _validate_destination(parent, dst, None, None)
-        _recheck_parent(parent, dst)
+        check_parent()
         _remove_verified(parent, displaced.name, old)
     except BaseException as exc:
         try:
@@ -165,7 +174,7 @@ def _delete_existing(parent: int, dst: Path, expected: str, mode: int | None) ->
                 raise _unresolved_move(parent, dst, displaced) from exc
             raise exc
         try:
-            _recheck_parent(parent, dst)
+            check_parent()
             atomic_publish.move_exclusive(parent, displaced.name, dst.name)
         except (OSError, ValueError) as restore:
             raise _unresolved_move(parent, dst, displaced) from restore
@@ -182,7 +191,7 @@ def replace_file(dst: Path, src: Path | None, mode: int, expected: str | None,
         return
     with open_directory(dst.parent) as parent:
         if src is None:
-            _delete_existing(parent, dst, expected, expected_mode)
+            delete_checked_file(parent, dst, expected, expected_mode)
             return
 
         name = ".tl-write-" + uuid.uuid4().hex
@@ -228,8 +237,8 @@ def replace_file(dst: Path, src: Path | None, mode: int, expected: str | None,
                 else:
                     atomic_publish.exchange(parent, name, dst.name)
                     staged = False
-                    _finish_exchange(parent, dst, dst.with_name(name), before, outgoing,
-                                     expected, expected_mode, incoming, mode & 0o777)
+                    finish_file_exchange(parent, dst, dst.with_name(name), before, outgoing,
+                                         expected, expected_mode, incoming, mode & 0o777)
         finally:
             if staged:
                 try:
