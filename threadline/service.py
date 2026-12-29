@@ -474,7 +474,7 @@ class BridgeService:
                 if hdr is not None and (best_hdr is None or float(hdr.get("updated_at") or 0.0) > float(best_hdr.get("updated_at") or 0.0)):
                     best_hdr = hdr
                     best_rt = rt
-            active_tasks = len(self.ledger.list_delegation_heads(child, include_closed=False, limit=10))
+            active_tasks, _ = self.ledger.active_delegation_summary(child)
             if best_hdr is not None or active_tasks > 0:
                 out.append({
                     "rel_path": rel_name,
@@ -729,7 +729,7 @@ class BridgeService:
         total_pins = self.ledger.count_active_pins(ws, linked_workspaces=linked, scope="all")
         unread = self.ledger.inbox_for_runtime(ws, self.host_runtime, linked_workspaces=linked, unread_only=True, mark_read=False)
         running_jobs = self.ledger.count_jobs(ws, linked_workspaces=linked)
-        active_delegations = self.ledger.list_delegation_heads(ws, linked_workspaces=linked, include_closed=False, limit=10)
+        active_count, active_delegations = self.ledger.active_delegation_summary(ws, linked_workspaces=linked, limit=6)
         aliases = self.ledger.list_aliases()
         child_repos = self._collect_child_repo_pulses(ws)
 
@@ -749,7 +749,7 @@ class BridgeService:
             "pinned_memories_count": total_pins,
             "unread_inbox_count": len(unread),
             "running_jobs_count": running_jobs,
-            "active_delegations_count": len(active_delegations),
+            "active_delegations_count": active_count,
             "active_delegations": [
                 {
                     "task_slug": d.get("task_slug") or d["id"],
@@ -904,7 +904,7 @@ class BridgeService:
 
         resp_limit = 6000 if verbose else 1200
         agents_digest = extract_live_agents_digest(ws, home=self.paths.home, max_chars=2400 if verbose else 1200)
-        active_delegations = self.ledger.list_delegation_heads(ws, linked_workspaces=linked, include_closed=False, limit=8)
+        active_delegations = self.ledger.list_delegation_heads(ws, linked_workspaces=linked, include_closed=False, limit=8, summary_only=True)
         child_repos = self._collect_child_repo_pulses(ws)
         return {
             "host_runtime": self.host_runtime,
@@ -2428,7 +2428,7 @@ class BridgeService:
         allow_overlap: bool = False,
     ) -> None:
         """派单前文件交集雷达：防止同一项目两张并行工单同时改同一文件导致合入踩踏。"""
-        active_heads = self.ledger.list_delegation_heads(ws, linked_workspaces=linked, include_closed=False, limit=None)
+        active_heads = self.ledger.list_delegation_heads(ws, linked_workspaces=linked, include_closed=False, limit=None, summary_only=True)
         for h in active_heads:
             h_slug = (h.get("task_slug") or "").lower()
             if h_slug and h_slug == new_slug.lower():
@@ -3066,6 +3066,7 @@ class BridgeService:
         cleanup: bool = True,
         verify_timeout_sec: int = 120,
         review_token: str | None = None,
+        offset: int = 0,
         _resources=None,
     ) -> dict[str, Any]:
         """管理工单。preview 只读，apply 可携带上次确认的 review_token。"""
@@ -3079,6 +3080,9 @@ class BridgeService:
         if force and norm_act == "preview":
             raise ValueError("预览不能强制覆盖")
 
+        if offset and norm_act != "list":
+            raise ValueError("offset 只用于 list")
+
         if norm_act == "gc":
             stats = self._run_storage_gc(ws, linked)
             return self._attach_pulse({"action": "gc", "workspace": str(ws), **stats}, ws, linked)
@@ -3086,10 +3090,11 @@ class BridgeService:
         if norm_act == "list":
             heads = self.ledger.list_delegation_heads(
                 ws, linked_workspaces=linked, include_closed=True, active_first=True, limit=21,
+                offset=offset, summary_only=True,
             )
             return self._attach_pulse({
                 "action": "list", "workspace": str(ws), "tasks": [_task_card(h) for h in heads[:20]],
-                "has_more": len(heads) > 20,
+                "has_more": len(heads) > 20, "next_offset": offset + 20 if len(heads) > 20 else None,
             }, ws, linked)
 
         if norm_act == "undo":

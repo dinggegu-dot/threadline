@@ -650,9 +650,42 @@ class BridgeLedger:
                 seen.add(key)
                 yield row
 
-    def _load_delegation(self, conn: sqlite3.Connection, exchange_id: str) -> dict[str, Any]:
-        row = conn.execute("SELECT * FROM exchanges WHERE id = ?", (exchange_id,)).fetchone()
-        return self._row_to_dict(row)
+    def _load_delegation(self, conn: sqlite3.Connection, exchange_id: str, *, summary_only: bool = False) -> dict[str, Any]:
+        if not summary_only:
+            row = conn.execute("SELECT * FROM exchanges WHERE id = ?", (exchange_id,)).fetchone()
+            return self._row_to_dict(row)
+        # 状态、列表、冲突检查无需载入模型正文与证据，旧记录中的非法 JSON 也不应挡住列表。
+        row = conn.execute(
+            f"SELECT {_DELEGATION_COLUMNS}, kind, created_iso, target_runtime, summary, "
+            "snapshot_json, spec_json, verify_json FROM exchanges WHERE id = ?", (exchange_id,),
+        ).fetchone()
+        result = dict(row)
+        for column, key in (("snapshot_json", "snapshot"), ("spec_json", "spec"), ("verify_json", "verify_report")):
+            try:
+                value = json.loads(result.pop(column) or "{}")
+            except ValueError:
+                value = {}
+            result[key] = value if isinstance(value, dict) else {}
+        return result
+
+    def active_delegation_summary(
+        self, workspace: Path, *, linked_workspaces: Iterable[Path] = (), limit: int = 0,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """计数不受展示条数影响。子项目只计数时不读取任何模型正文。"""
+        group = self._workspace_group(workspace, linked_workspaces)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            count = 0
+            recent = []
+            for row in self._delegation_head_rows(conn, _group_project_keys(group), _make_group_authorizer(group)):
+                if row["status"] not in _CLOSED_DELEGATION_STATUSES:
+                    count += 1
+                    if count <= limit:
+                        recent.append(self._load_delegation(conn, row["id"], summary_only=True))
+            return count, recent
+        finally:
+            conn.close()
 
     def list_delegation_heads(
         self,
@@ -662,10 +695,15 @@ class BridgeLedger:
         include_closed: bool = False,
         limit: int | None = 20,
         active_first: bool = False,
+        offset: int = 0,
+        summary_only: bool = False,
     ) -> list[dict[str, Any]]:
         """按项目及沙箱路径取链头。limit=None 遍历全部符合条件的工单。"""
+        if offset < 0:
+            raise ValueError("offset 不能为负数")
         if limit is not None and limit <= 0:
             return []
+        stop = None if limit is None else offset + limit
         group = self._workspace_group(workspace, linked_workspaces)
         project_keys = _group_project_keys(group)
         is_authorized = _make_group_authorizer(group)
@@ -680,14 +718,14 @@ class BridgeLedger:
                     if not include_closed:
                         continue
                     if active_first:
-                        if limit is None or len(closed) < limit:
+                        if stop is None or len(closed) < stop:
                             closed.append(row["id"])
                         continue
                 selected.append(row["id"])
-                if limit is not None and len(selected) == limit:
+                if stop is not None and len(selected) == stop:
                     break
-            selected.extend(closed if limit is None else closed[:limit - len(selected)])
-            return [self._load_delegation(conn, exchange_id) for exchange_id in selected]
+            selected.extend(closed if stop is None else closed[:stop - len(selected)])
+            return [self._load_delegation(conn, eid, summary_only=summary_only) for eid in selected[offset:]]
         finally:
             conn.close()
 

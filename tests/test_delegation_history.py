@@ -129,3 +129,19 @@ class DelegationHistoryTest(unittest.TestCase):
         self.assertEqual(self.ledger.resolve_delegation_head(self.workspace, first["id"])["id"], current["id"])
         self.assertEqual(self.ledger.resolve_delegation_head(self.workspace)["id"], current["id"])
         self.assertEqual(self.ledger.list_delegation_heads(self.workspace)[0]["id"], current["id"])
+
+    def test_paginated_cards_do_not_load_response_and_counts_are_not_capped(self):
+        ids = [self.record(f"path-{i}", f"task-{i}")["id"] for i in range(32)]
+        closed = [self.record(f"closed-{i}", status="discarded")["id"] for i in range(16)]
+        with sqlite3.connect(str(self.ledger.db_path)) as conn:
+            conn.execute("UPDATE exchanges SET response_json = 'invalid'")
+        count, recent = self.ledger.active_delegation_summary(self.workspace, limit=6)
+        self.assertEqual(count, 32)
+        self.assertEqual([r["id"] for r in recent], ids[::-1][:6])
+        collected = []
+        for offset in (0, 20, 40):
+            page = self.ledger.list_delegation_heads(
+                self.workspace, include_closed=True, active_first=True, limit=20, offset=offset, summary_only=True,
+            )
+            collected.extend(r["id"] for r in page)
+        self.assertEqual(collected, ids[::-1] + closed[::-1])

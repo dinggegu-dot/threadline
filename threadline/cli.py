@@ -191,6 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--workspace")
     p_app.add_argument("--action", choices=("list", "preview", "apply", "discard", "undo", "gc"))
     p_app.add_argument("--slug", dest="task_slug", help="工单名或精确 exchange_id")
+    p_app.add_argument("--offset", type=int, help="继续列出工单，传入上一页的 next_offset")
     p_app.add_argument("--review-token", help="上一次 preview 返回的 review_token，状态变化时停止合入")
     p_app.add_argument("--verify-timeout", dest="verify_timeout_sec", type=int, help="复验超时秒数（15–300）")
     p_app.add_argument("--force", action="store_true", help="允许覆盖后续手改。不能与 --review-token 一起用")
