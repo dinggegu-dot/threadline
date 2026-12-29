@@ -16,6 +16,13 @@ _REPOSITORY_ENV = frozenset({
 
 def git(repo: Path, *args: str, input_bytes: bytes | None = None, check: bool = False,
         timeout: int = 20) -> subprocess.CompletedProcess[bytes]:
+    env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV}
+    # 只访问本机已有对象。部分克隆缺失对象时停止，不自动连接远端补取。
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    if args[:1] == ("fetch",):
+        if "file" not in env.get("GIT_ALLOW_PROTOCOL", "file").split(":"):
+            raise ValueError("当前 Git 策略不允许读取本机仓库")
+        env["GIT_ALLOW_PROTOCOL"] = "file"
     # status 不应刷新用户索引。差异采集、行号定位与隔离基线使用同一份原始字节。
     if args[:1] == ("diff",):
         args = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", *args[1:])
@@ -23,7 +30,7 @@ def git(repo: Path, *args: str, input_bytes: bytes | None = None, check: bool = 
         # 内容改回原状但时间戳不同，diff 仍可能绕过可选锁刷新索引。
         ["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false",
          "-c", "diff.autoRefreshIndex=false", "-c", "core.hooksPath=/dev/null", *args],
-        cwd=str(repo), env={key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV},
+        cwd=str(repo), env=env,
         input=input_bytes, capture_output=True, check=check, timeout=timeout,
     )
 

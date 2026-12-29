@@ -86,6 +86,48 @@ class GitIsolationTests(unittest.TestCase):
         self.assertEqual((linked / "app.py").read_bytes(), (self.repo / "app.py").read_bytes())
         self.assertEqual((snapshot(self.repo), (linked / ".git").read_bytes()), before)
 
+    def test_committing_a_staged_blob_does_not_retimestamp_source_objects(self):
+        # 对象借用会让 git add 刷新原仓已有对象的时间，特别是有重复内容和已暂存文件时。
+        (self.repo / "same.py").write_bytes((self.repo / "app.py").read_bytes())
+        git(self.repo, "add", "same.py")
+        git(self.repo, "commit", "-qm", "duplicate")
+        (self.repo / "app.py").write_text("local staged contents\n")
+        git(self.repo, "add", "app.py")
+        for obj in (self.repo / ".git/objects").glob("??/*"):
+            if obj.is_file():
+                os.utime(obj, (1000, 1000))
+        before = snapshot(self.repo)
+        private, _ = create_isolated_worktree(self.repo, self.root / "task", include_dirty=True)
+        self.assertEqual((private / "app.py").read_text(), "local staged contents\n")
+        self.assertEqual(before, snapshot(self.repo))
+        self.assertFalse((private / ".git/objects/info/alternates").exists())
+        remove_isolated_worktree(self.repo, private)
+        self.assertEqual(before, snapshot(self.repo))
+
+    def test_checkout_can_read_its_baseline_while_original_is_unavailable(self):
+        parent = git(self.repo, "rev-parse", "HEAD").strip()
+        (self.repo / "other").write_text("another commit")
+        git(self.repo, "add", "other")
+        git(self.repo, "commit", "-qm", "second")
+        before = snapshot(self.repo)
+        private, base = create_isolated_worktree(self.repo, self.root / "task", ref=parent.decode())
+        moved = self.repo.rename(self.root / "relocated")
+        self.assertEqual(git(private, "show", base + ":app.py"), (moved / "app.py").read_bytes())
+        self.assertEqual(git(private, "remote"), b"")
+        self.assertEqual(git(private, "rev-list", "--count", "HEAD").strip(), b"1")
+        moved.rename(self.repo)
+        remove_isolated_worktree(self.repo, private)
+        self.assertEqual(snapshot(self.repo), before)
+
+    def test_checkout_cleans_up_if_local_git_transport_is_disabled(self):
+        before = snapshot(self.repo)
+        dest = self.root / "no-local-transport"
+        with patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": ""}):
+            with self.assertRaisesRegex(ValueError, "Git 策略"):
+                create_isolated_worktree(self.repo, dest)
+        self.assertFalse(dest.exists())
+        self.assertEqual(snapshot(self.repo), before)
+
     def test_no_dirty_excludes_uncommitted_source_from_prompt_and_focus_attachments(self):
         for kind in ("delegate", "elevate", "try_worktree"):
             with self.subTest(kind=kind):

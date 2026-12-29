@@ -1,4 +1,4 @@
-"""仓外 Git 工作树有自己的索引、引用和对象写入区，只借用主仓已有的提交对象。"""
+"""在仓外建立只有一份基线提交的独立 Git 工作树，不共享原仓可写对象。"""
 from __future__ import annotations
 
 import json
@@ -62,9 +62,6 @@ def initialize(repo: Path, dest: Path, ref: str) -> str:
         raise ValueError(f"无法解析隔离基线提交：{ref}")
     location = git(repo, "rev-parse", "--git-common-dir", check=True).stdout.removesuffix(b"\n")
     common = (repo / os.fsdecode(location)).resolve(strict=True)
-    objects = os.fsencode(common / "objects")
-    if b"\n" in objects or b"\r" in objects:
-        raise ValueError("Git 对象库路径包含换行，无法建立临时工作树")
     # 不允许已有目录、符号链接或主仓内路径充当私有 Git 管理区。
     if dest == repo or repo in dest.parents:
         raise ValueError("隔离工作树必须位于主仓外")
@@ -75,7 +72,12 @@ def initialize(repo: Path, dest: Path, ref: str) -> str:
         git(dest, "init", "-q", "--template=", f"--object-format={object_format}", check=True)
         private = dest / ".git"
         atomic_write_private_json(private / _MARKER, {"source": str(repo), "identity": owner})
-        (private / "objects/info/alternates").write_bytes(objects + b"\n")
+        # alternates 甚至会在 git add 时刷新原仓同内容对象的 mtime。仅从本机读取一个提交，
+        # 不建立硬链接、共享对象目录或远端登记，原仓之后的清理不会破坏在途工单。
+        fetch = git(dest, "fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules",
+                    "--no-write-fetch-head", "--no-auto-maintenance", str(repo), sha, timeout=60)
+        if fetch.returncode:
+            raise ValueError("不能从本机原仓读取完整的隔离基线，请检查提交及对象是否可用")
         _local_layout(repo, dest, common)
         git(dest, "checkout", "--quiet", "--detach", "--no-recurse-submodules", sha, check=True, timeout=30)
         return sha

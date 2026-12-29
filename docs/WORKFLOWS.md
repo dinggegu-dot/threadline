@@ -31,6 +31,7 @@
 - `background=true` 返回 `job_id`。之后调用 `peer_jobs(action="get", job_id=任务ID, wait_sec=5)`。`job_id` 用于查进度，`result_exchange_id` 用于审阅工单。后台失败仍可保留返工报告。
 - 如果只想使用 Git 已提交的版本，派单传 `include_dirty=false`。终端的 `delegate`、`elevate`、`try-worktree` 都支持 `--no-dirty`。代码摘录、项目规则和仓内附件从该版本读取。仅存在于主目录的未跟踪附件会被拒绝。普通目录没有可检出的提交，仍以当前文件为准。
 - 这个选项只控制工作树版本。另行提供的目标、项目置顶、外部资料、关联项目和只读依赖仍有各自的授权边界。明确指定 `stack_on` 还会叠加前序工单。请先核对这些输入。
+- 新的 Git 副本只取本机一份基线提交，不包含更早的历史或标签。如果验收依赖特定分支、历史对比或 `git describe`，请把这部分检查单独放到有完整历史的受控副本中，并在确认前核对结果。
 - 后台执行进程未能确认启动，超过 30 秒后查询可见 `spawn_timeout`。若主结果已入账但终态回执中断，查询会尝试从同一轮结果恢复并标记 `result_recovered`。先按 `result_exchange_id` 找结果，避免重复派单。
 
 ## 2. 在当前代码上预览
