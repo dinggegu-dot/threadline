@@ -17,7 +17,7 @@ _RECEIPT_FIELDS = (
     "exchange_id", "job_id", "result_exchange_id", "panel_exchange_id", "parent_exchange_id",
     "pin_id", "message_id", "task_slug", "action", "status", "stage", "failed", "ledger_updated",
     "applied", "undone", "discarded", "can_apply", "review_token", "undo_bundle_path",
-    "recovery_required", "recovery_path",
+    "recovery_required", "recovery_path", "sandbox_missing",
     "recovery", "bundle_cleaned", "sandbox_cleaned", "cleanup_warnings", "can_undo", "gate_passed", "conflict", "combined_verify_failed",
     "will_reverify", "next_action", "has_more", "next_offset", "counts", "total_active_pins",
     "omitted_pins_count", "active_delegations_count", "upserted_count",
@@ -31,7 +31,7 @@ _ROW_IDENTITY = ("id", "exchange_id", "session_id", "job_id", "result_exchange_i
 
 _JOB_ROW = ("job_id", "result_exchange_id", "task_slug", "status", "stage", "kind")
 _TASK_ROW = ("exchange_id", "task_slug", "status", "gate_passed", "can_undo", "next_action", "round_index",
-             "recovery_required", "recovery_path")
+             "recovery_required", "recovery_path", "workspace", "sandbox_missing")
 _PIN_ROW = ("id", "active", "scope", "category", "slug", "supersedes_id")
 _EXCHANGE_ROW = ("id", "exchange_id", "parent_exchange_id", "round_index", "kind", "status", "route", "matched_field")
 _SESSION_ROW = ("session_id", "runtime", "updated_iso")

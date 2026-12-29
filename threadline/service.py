@@ -22,11 +22,11 @@ from . import (
     normalize_task_slug,
     runtime_label,
 )
-from . import recovery
-from .file_transaction import CommitRejected
+from . import recovery, sandbox_state
 from .ast_slicer import build_smart_context_slices, detect_sandbox_env_manifest
 from .config import (
     BridgePaths,
+    canonical_project_key,
     discover_child_git_repos,
     extract_live_agents_digest,
     fence_untrusted_history,
@@ -36,6 +36,7 @@ from .config import (
 )
 from .drivers import DriverInvocationError, PeerRunResult, build_driver_registry
 from .evidence import verify_findings_evidence
+from .file_transaction import CommitRejected
 from .git_truth import (
     _snapshot_main_dirty_digest,
     apply_worktree_changeset,
@@ -241,14 +242,18 @@ class BridgeService:
     def _lock_sandbox(self, resources: ExitStack, head: dict[str, Any], ws: Path, linked: tuple[Path, ...]) -> Path:
         """同一工单的返工、丢弃与合入互斥，其他工单可并行。"""
         root = Path(head["worktree_path"])
-        if root.parent.resolve() != self.paths.worktrees_dir.resolve() or root.is_symlink():
-            raise ValueError("工单路径不属于受管隔离区")
+        issue = sandbox_state.problem(head, self.paths.worktrees_dir)
+        if issue:
+            raise ValueError(issue["reason"])
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         resources.callback(os.close, fd)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("该隔离区正在返工或收口，请稍后重试") from exc
+        if (not os.path.samestat(root.lstat(), os.fstat(fd))
+                or sandbox_state.problem(head, self.paths.worktrees_dir)):
+            raise ValueError("等候工单锁时隔离目录已变化，请重新核对")
         current = self.ledger.resolve_delegation_head(ws, head["id"], linked_workspaces=linked)
         if current["id"] != head["id"] or current["status"] in {"applied", "undone", "discarded"}:
             raise ValueError("工单已更新或结单，请重新核对")
@@ -274,13 +279,16 @@ class BridgeService:
             raise
 
     def _finish_transition(
-        self, payload: dict, ws: Path, linked: tuple[Path, ...], *, sandbox: Path | None = None,
+        self, payload: dict, ws: Path, linked: tuple[Path, ...], *, sandbox_head: dict | None = None,
         retain: bool = False,
     ) -> dict:
         """文件和状态已经一致。后续清理故障必须返回原始结果，防止用户重复操作。"""
         warnings = list(payload.get("cleanup_warnings") or [])
+        sandbox = Path(sandbox_head["worktree_path"]) if sandbox_head else None
         if sandbox is not None:
             try:
+                if sandbox_state.problem(sandbox_head, self.paths.worktrees_dir):
+                    raise ValueError("结单期间原隔离目录已变化")
                 if retain:
                     # 主动保留时从本次合入重新计算闲置时间，避免同次 GC 立即删除。
                     os.utime(sandbox, follow_symlinks=False)
@@ -289,6 +297,7 @@ class BridgeService:
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 detail = "未能延长隔离区保留期" if retain else "隔离区未完全清理"
                 warnings.append(f"工单已结单，{detail}，请核对：{sandbox}")
+                retain = True
         try:
             self._run_storage_gc(ws, linked, preserve=sandbox if retain else None)
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
@@ -1679,17 +1688,12 @@ class BridgeService:
             if find_git_root(Path(ex["workspace"])) != repo_root:
                 raise ValueError("拒绝将试改写入不同的关联仓库")
             wt_str = str(ex.get("worktree_path") or "")
-            if not wt_str or not Path(wt_str).is_dir():
-                raise ValueError(f"隔离工作树目录已不存在或已被清理：{wt_str}")
+            if norm_action == "discard":
+                result = self.peer_apply(ws, action="discard", task_slug=ex["id"])
+                return {**result, "worktree_path": wt_str}
             wt_path = self._lock_sandbox(_resources, ex, ws, linked)
             snap = ex.get("snapshot") or {}
             base_sha = str(snap.get("base_sha") or "HEAD")
-
-            if norm_action == "discard":
-                self._mark_resolved(ex, "discarded")
-                return self._finish_transition({
-                    "action": "discard", "exchange_id": ex["id"], "worktree_path": wt_str, "discarded": True,
-                }, ws, linked, sandbox=wt_path)
 
             if not ex.get("worktree_digest"):
                 raise ValueError("隔离试改内容已变化，请重新核对")
@@ -1708,7 +1712,7 @@ class BridgeService:
             )
             result = {"action": "apply", "exchange_id": ex["id"], "worktree_cleaned": False, **apply_res}
             if apply_res.get("applied"):
-                self._finish_transition(result, ws, linked, sandbox=wt_path, retain=not cleanup)
+                self._finish_transition(result, ws, linked, sandbox_head=ex, retain=not cleanup)
                 result["worktree_cleaned"] = result.get("sandbox_cleaned", False)
             return result
 
@@ -1762,7 +1766,8 @@ class BridgeService:
             repo_root, wt_dest, include_dirty=include_dirty, home=self.paths.home
         )
 
-        _resources.callback(remove_isolated_sandbox, repo_root, wt_path)
+        sandbox_identity = sandbox_state.identity(wt_path)
+        _resources.callback(remove_isolated_sandbox, repo_root, wt_path, expected_identity=sandbox_identity)
         prompt = (
             f"你正在隔离的 Git Worktree（{wt_path}）中为用户的项目试改一个可对比版本（档位={norm_depth}）。"
             "你的改动绝对不会影响用户主工作区，用户将在审阅 Diff 后决定是否一键合入。\n\n"
@@ -1805,6 +1810,7 @@ class BridgeService:
                 "base_sha": base_sha,
                 "main_dirty_digest": main_dirty_digest,
                 "file_modes": changeset["file_modes"],
+                "sandbox_identity": sandbox_identity,
                 "include_dirty": include_dirty,
             },
         )
@@ -2427,7 +2433,8 @@ class BridgeService:
             )
         sb_root = Path(sb_meta["sandbox_root"]).resolve()
         provisional = _resources.enter_context(ExitStack())
-        provisional.callback(remove_isolated_sandbox, ws, sb_root)
+        sandbox_identity = sandbox_state.identity(sb_root)
+        provisional.callback(remove_isolated_sandbox, ws, sb_root, expected_identity=sandbox_identity)
 
         # 组装 5+3 高信噪比《施工契约》
         disk = collect_disk_truth(ws, extra_read_paths=(*linked, *extras), max_diff_chars=3600)
@@ -2581,6 +2588,7 @@ class BridgeService:
             status=status_str,
             round_index=1,
             snapshot={
+                "sandbox_identity": sandbox_identity,
                 "sandbox_kind": sb_meta["kind"],
                 "base_sha": sb_meta["base_sha"],
                 "include_dirty": include_dirty,
@@ -2660,9 +2668,11 @@ class BridgeService:
         recovery.require_resolved(recovery.pending(self.paths.backups_dir).get(parent["id"]))
         slug = parent.get("task_slug") or parent["id"]
         sb_str = str(parent.get("worktree_path") or "")
-        if not sb_str or not Path(sb_str).is_dir():
-            raise ValueError(f"工单 {slug!r} 的隔离沙箱目录已不存在或已被清理：{sb_str}")
+        issue = sandbox_state.problem(parent, self.paths.worktrees_dir)
+        if issue:
+            raise ValueError(issue["reason"])
         sb_root = Path(sb_str).resolve() if background else self._lock_sandbox(_resources, parent, ws, linked)
+        sandbox_identity = sandbox_state.identity(sb_root)
         sb_meta = load_sandbox_metadata(sb_root)
         if sb_meta is None:
             if parent["kind"] == "try_worktree":
@@ -2830,6 +2840,7 @@ class BridgeService:
             round_index=next_round,
             resumed_from_session=run.resumed_from,
             snapshot={
+                "sandbox_identity": sandbox_identity,
                 "sandbox_kind": sb_meta.get("kind", "git_worktree"),
                 "base_sha": sb_meta.get("base_sha", ""),
                 "changed_files": sorted([*changeset["modified_or_added"], *changeset["deleted"]]),
@@ -2904,11 +2915,16 @@ class BridgeService:
                 offset=offset, summary_only=True,
             )
             pending = recovery.pending(self.paths.backups_dir)
+            project_key = canonical_project_key(ws)
             tasks = []
             for head in heads[:20]:
                 card = task_card(head)
                 if head["id"] in pending:
                     card.update(recovery.notice(pending[head["id"]]))
+                elif card["next_action"] and head.get("project_key") != project_key:
+                    card["next_action"] = "switch_workspace"
+                elif card["next_action"] and head["status"] != "applied":
+                    card.update(sandbox_state.problem(head, self.paths.worktrees_dir))
                 tasks.append(card)
             return self._attach_pulse({
                 "action": "list", "workspace": str(ws), "tasks": tasks,
@@ -2941,16 +2957,33 @@ class BridgeService:
         recovery.require_resolved(pending_bundle)
         slug = head.get("task_slug") or head["id"]
         sb_str = str(head.get("worktree_path") or "")
-        if not sb_str or not Path(sb_str).is_dir():
-            raise ValueError(f"工单 {slug!r} 的隔离沙箱目录已不存在或已被清理：{sb_str}")
+        issue = sandbox_state.problem(head, self.paths.worktrees_dir)
+        if issue:
+            if norm_act == "preview":
+                return self._attach_pulse({"action": "preview", **task_card(head), **issue}, ws, linked)
+            if norm_act != "discard" or not issue.get("sandbox_missing"):
+                raise ValueError(issue["reason"])
+            # 原目录已丢失。不调用目录删除器，避免误删之后出现的同名目录。
+            self._mark_resolved(head, "discarded")
+            warnings = sandbox_state.retire_seal(Path(sb_str)) if head["kind"] != "try_worktree" else []
+            return self._finish_transition({
+                "action": "discard", "task_slug": slug, "exchange_id": head["id"],
+                "sandbox_missing": True, "discarded": True, "cleanup_warnings": warnings,
+            }, ws, linked)
         sb_root = self._lock_sandbox(_resources, head, ws, linked)
 
         if norm_act == "discard":
+            if not (head.get("snapshot") or {}).get("sandbox_identity"):
+                if head["kind"] == "try_worktree":
+                    if not (sb_root / ".git").is_file() or find_git_root(sb_root) != sb_root:
+                        raise ValueError("无法核实旧隔离工作树，请人工核对")
+                elif not load_sandbox_metadata(sb_root):
+                    raise ValueError("无法核实旧隔离目录，请人工核对")
             self._mark_resolved(head, "discarded")
             return self._finish_transition({
                 "action": "discard", "task_slug": slug, "exchange_id": head["id"],
                 "sandbox_root": sb_str, "discarded": True,
-            }, ws, linked, sandbox=sb_root)
+            }, ws, linked, sandbox_head=head)
 
         preview = norm_act == "preview"
         if head["kind"] != "try_worktree":
@@ -3015,7 +3048,7 @@ class BridgeService:
             "sandbox_cleaned": False, **apply_res,
         }
         if apply_res.get("applied"):
-            return self._finish_transition(result, ws, linked, sandbox=sb_root, retain=not cleanup)
+            return self._finish_transition(result, ws, linked, sandbox_head=head, retain=not cleanup)
         return self._attach_pulse(result, ws, linked)
 
     # ------------------------------------------------------------------
@@ -3128,7 +3161,8 @@ class BridgeService:
         sb_meta = create_isolated_sandbox(ws, sb_dest, include_dirty=include_dirty, home=self.paths.home)
         sb_root = Path(sb_meta["sandbox_root"]).resolve()
         provisional = _resources.enter_context(ExitStack())
-        provisional.callback(remove_isolated_sandbox, ws, sb_root)
+        sandbox_identity = sandbox_state.identity(sb_root)
+        provisional.callback(remove_isolated_sandbox, ws, sb_root, expected_identity=sandbox_identity)
         exec_cwd = Path(sb_meta["exec_cwd"]).resolve()
         shots_dir = Path(sb_meta["tmp_dir"]).resolve() / "shots"
 
@@ -3450,6 +3484,7 @@ class BridgeService:
             status=status_str,
             round_index=1,
             snapshot={
+                "sandbox_identity": sandbox_identity,
                 "sandbox_kind": sb_meta["kind"],
                 "base_sha": sb_meta["base_sha"],
                 "changed_files": sorted([*last_cs["modified_or_added"], *last_cs["deleted"]]),

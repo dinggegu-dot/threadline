@@ -28,6 +28,9 @@ _NEXT = {
     "undo": "可按工单 ID 撤回",
     "review_legacy_diff": "旧版试改单，核对原始差异或重新派单",
     "inspect_recovery": "等待写入完成。如已中断，先人工核对恢复包和主目录",
+    "discard_missing": "核对 ID 后用 apply --action discard --slug <工单 ID> 只关闭记录",
+    "inspect_sandbox": "检查原隔离目录及访问权限",
+    "switch_workspace": "用 --workspace 指定下方的原工作区后再操作",
     "redispatch": "核对未带入的本地改动，再重新派单或恢复一致的工作区",
 }
 
@@ -58,6 +61,10 @@ def _render_list(payload: dict) -> list[str]:
             status_label = "旧版试改单"
         if task.get("recovery_required"):
             status_label = "待核对恢复包"
+        elif task.get("sandbox_missing"):
+            status_label = "隔离副本已丢失"
+        elif task.get("next_action") == "inspect_sandbox":
+            status_label = "隔离目录待核对"
         item_id = _text(task.get("exchange_id"))
         lines.extend(["", f"{status_label} · {_text(task.get('task_slug')) or item_id}"])
         detail = [part for part in (
@@ -70,6 +77,8 @@ def _render_list(payload: dict) -> list[str]:
         next_step = _next(task)
         if next_step:
             lines.append(f"  下一步  {next_step}")
+        if task.get("workspace") and task["workspace"] != payload.get("workspace"):
+            lines.append(f"  原工作区  {_text(task['workspace'])}")
         if task.get("recovery_path"):
             lines.append(f"  恢复包  {_text(task['recovery_path'])}")
     if any(task.get("next_action") in {"preview", "iterate"} for task in tasks):
@@ -92,6 +101,8 @@ def _render_preview(payload: dict) -> list[str]:
         title = "发现冲突 · 暂缓合入"
     elif payload.get("next_action") == "review_legacy_diff":
         title = "旧版试改单 · 请核对原始差异"
+    elif payload.get("sandbox_missing"):
+        title = "隔离副本已丢失"
     elif payload.get("gate_passed") is False or payload.get("combined_verify_failed"):
         title = "验收受阻 · 暂缓合入"
     elif payload.get("next_action") == "discard":

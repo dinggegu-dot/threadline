@@ -20,6 +20,7 @@ def task_card(head: dict[str, Any]) -> dict[str, Any]:
         next_action = "preview" if status == "ready" else "iterate"
     return {
         "task_slug": head.get("task_slug") or head["id"], "exchange_id": head["id"],
+        "workspace": head.get("workspace") or "",
         "status": status, "round_index": head["round_index"], "target_runtime": head["target_runtime"],
         "gate_passed": (head.get("verify_report") or {}).get("passed"),
         "changed_files": (head.get("snapshot") or {}).get("changed_files") or [],

@@ -307,7 +307,8 @@ def build_tools(registered_runtimes: tuple[str, ...] = ("codex", "antigravity", 
         ),
         _tool_spec(
             "peer_apply",
-            "管理工单。list 查状态，preview 只读核对差异与冲突。用户确认后用同一工单 ID 和 review_token 执行 apply。discard 丢弃，undo 撤回，gc 清缓存。",
+            "管理工单。list 查看归属和状态，preview 只读核对差异与冲突。用户确认后用同一工单 ID 和 review_token 执行 apply。"
+            "discard 丢弃，隔离副本已丢失时只关闭记录。undo 撤回，多张可撤回时请指定 ID。gc 清缓存。",
             {
                 "workspace": ws_prop,
                 "action": {"type": "string", "enum": ["list", "preview", "apply", "discard", "undo", "gc"]},

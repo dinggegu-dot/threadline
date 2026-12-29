@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable, Iterable
 
 from . import recovery
+from .sandbox_state import identity as sandbox_identity, seal_path as _seal_path
 from .scope import normalize_scope_pattern as _normalize_scope_pattern, path_matches_pattern as _path_matches_pattern
 from .file_clone import copy_entry_cow as _copy_entry_cow
 from .file_transaction import (RecoveryRequired, checked_path, commit_files, file_hash,
@@ -158,10 +159,6 @@ def _capture_flat_tree_hashes(
             except FileNotFoundError:
                 continue
     return out
-
-
-def _seal_path(root: Path) -> Path:
-    return root.with_name("." + root.name + ".seal")
 
 
 def original_workspace(meta: dict[str, Any], home: Path) -> Path:
@@ -369,13 +366,16 @@ def create_isolated_sandbox(
     return meta
 
 
-def remove_isolated_sandbox(primary_or_ws: Path, sandbox_root: Path) -> None:
+def remove_isolated_sandbox(primary_or_ws: Path, sandbox_root: Path, *,
+                            expected_identity: list[int] | None = None) -> None:
     """安全清理 Git Worktree 或非 Git APFS 隔离沙箱（绝不追踪删除水合软链指向的主目录真实依赖）。"""
-    if sandbox_root.is_symlink():
+    if sandbox_root.name in {"", ".", ".."} or sandbox_root.is_symlink():
         raise ValueError("拒绝通过软链删除隔离目录")
     git_root = find_git_root(primary_or_ws)
     primary = (git_root or primary_or_ws).resolve()
-    sandbox_root = sandbox_root.resolve()
+    sandbox_root = sandbox_root.parent.resolve() / sandbox_root.name
+    if expected_identity is not None and sandbox_identity(sandbox_root) != expected_identity:
+        raise ValueError("隔离目录已被替换，保留原路径供人工核对")
     if primary == sandbox_root or sandbox_root in primary.parents or primary in sandbox_root.parents:
         raise ValueError("拒绝清理与主工作区重叠的目录")
     # rmtree 不跟随目录内软链。禁止读取待删沙箱提供的 unlink 路径。

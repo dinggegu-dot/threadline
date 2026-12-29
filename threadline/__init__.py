@@ -97,6 +97,8 @@ def normalize_task_slug(raw_slug: str | None, fallback_text: str = "") -> str:
         if cand and cand[0] in "-_":
             cand = "t" + cand
         cand = cand[:48].rstrip("-_")
+        if re.fullmatch(r"ex-[0-9a-f]{12}", cand):
+            raise ValueError("task_slug 不能使用 exchange_id 的格式，请换一个工单名")
         if cand and cand not in ("latest", "all", "none") and SAFE_TASK_SLUG_RE.fullmatch(cand):
             return cand
         raise ValueError(
