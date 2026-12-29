@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from test_v5_supervised_delegation import _ScriptedSandboxDriver
+from threadline import file_transaction
 from threadline.config import BridgePaths
 from threadline.file_transaction import RecoveryRequired
 from threadline.review_view import render_review
@@ -129,6 +130,21 @@ class InterruptedWriteTests(unittest.TestCase):
             self.assertEqual(ledger.get(self.ident)["status"], "undone")
             self.assertEqual(self.path.read_text(), "original")
             self.assertFalse(bundle.exists())
+
+    def test_interruption_at_the_return_from_publication_keeps_the_only_original(self):
+        publish = file_transaction.replace_file
+
+        def publish_and_interrupt(*args, **kwargs):
+            publish(*args, **kwargs)
+            raise KeyboardInterrupt()
+
+        with patch.object(file_transaction, "replace_file", side_effect=publish_and_interrupt):
+            with self.assertRaises(RecoveryRequired):
+                self.svc.peer_apply(self.ws, action="apply")
+        self.assertEqual(self.path.read_text(), "edited")
+        task = self.svc.peer_apply(self.ws)["tasks"][0]
+        self.assertEqual(task["next_action"], "inspect_recovery")
+        self.assertEqual((Path(task["recovery_path"]) / "files/note").read_text(), "original")
 
     def test_unreadable_commit_outcome_retains_both_versions(self):
         ledger = self.svc.ledger

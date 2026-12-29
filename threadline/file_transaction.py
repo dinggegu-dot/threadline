@@ -122,6 +122,21 @@ def _unresolved_move(parent: int, dst: Path, displaced: Path) -> RecoveryRequire
     )
 
 
+def finish_file_creation(parent: int, dst: Path, staged: os.stat_result, digest: str, mode: int, *,
+                         recheck_parent: Callable[[], None] | None = None) -> os.stat_result:
+    """排他创建之后，验证同一目录和实际发布的字节，不能把改名后的旧目录当作成功。"""
+    try:
+        published = _verified_move(parent, dst, digest, mode, staged)
+        if recheck_parent:
+            recheck_parent()
+        else:
+            _recheck_parent(parent, dst)
+        return published
+    except BaseException as exc:
+        actual = atomic_publish.directory_path(parent, dst.parent) / dst.name
+        raise RecoveryRequired(f"新增文件发布后路径或内容变化，请核对：{actual}") from exc
+
+
 def finish_file_exchange(parent: int, dst: Path, displaced: Path,
                          before: os.stat_result, outgoing: os.stat_result,
                          expected: str, expected_mode: int | None, incoming: str, mode: int,
@@ -224,16 +239,11 @@ def replace_file(dst: Path, src: Path | None, mode: int, expected: str | None,
                     raise ValueError(f"暂存文件已变化：{dst}")
                 if expected is None:
                     try:
-                        os.link(name, dst.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                        atomic_publish.move_exclusive(parent, name, dst.name)
                     except FileExistsError as exc:
                         raise ValueError(f"落盘前文件已变化：{dst}") from exc
                     staged = False
-                    try:
-                        os.unlink(name, dir_fd=parent)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as exc:
-                        raise RecoveryRequired(f"文件已发布，但暂存项需人工检查：{dst.parent / name}") from exc
+                    finish_file_creation(parent, dst, outgoing, incoming, mode & 0o777)
                 else:
                     atomic_publish.exchange(parent, name, dst.name)
                     staged = False
@@ -303,6 +313,7 @@ def commit_files(root: Path, files: dict, originals: Path, expected: dict, befor
     if before_write:
         before_write(saved)
     committing = False
+    in_flight = None
     try:
         for rel, (src, mode, digest) in files.items():
             dst = checked_path(root, rel)
@@ -311,8 +322,10 @@ def commit_files(root: Path, files: dict, originals: Path, expected: dict, befor
                     if root in parent.parents and not parent.exists():
                         parent.mkdir()
                         created.append(str(parent.relative_to(root)))
+            in_flight = rel
             replace_file(dst, src, mode, expected[rel], digest, expected_mode=saved[rel][1])
             completed.append(rel)
+            in_flight = None
         # 进入状态提交后，只有确认未提交才可以补偿文件。中断可能发生在 SQLite 提交之后。
         if after_write:
             committing = True
@@ -322,6 +335,15 @@ def commit_files(root: Path, files: dict, originals: Path, expected: dict, befor
         if committing and not isinstance(exc, CommitRejected):
             raise RecoveryRequired(f"无法确认账本提交结果，请保留现场并核对原件：{originals}") from exc
         failures = []
+        if in_flight is not None and in_flight not in completed and not isinstance(exc, RecoveryRequired):
+            # 文件可能已经发布，但调用在返回与登记之间被中断。此时不能清理唯一的原件。
+            try:
+                unknown = (not isinstance(exc, Exception)
+                           or file_hash(checked_path(root, in_flight)) == files[in_flight][2])
+            except (OSError, ValueError):
+                unknown = True
+            if unknown:
+                failures.append(in_flight)
         for rel in reversed(completed):
             try:
                 src, mode, digest = saved[rel]

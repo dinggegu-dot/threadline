@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from test_v5_supervised_delegation import _ScriptedSandboxDriver, _init_git_repo
-from threadline import file_transaction
+from threadline import atomic_publish, file_transaction
 from threadline.config import BridgePaths
 from threadline.git_truth import apply_worktree_changeset, compute_worktree_changeset, create_isolated_worktree
 from threadline.service import BridgeService
@@ -48,20 +48,48 @@ class PublishTests(unittest.TestCase):
             return {}
 
         service, ident, token = self.delegate(edit)
-        real_link = os.link
+        real_move = atomic_publish.move_exclusive
 
-        def owner_creates_target(src, dst, **kwargs):
+        def owner_creates_target(parent, src, dst):
             if dst == "z.txt":
                 (self.project / dst).write_text("owner wrote just before publication")
-            return real_link(src, dst, **kwargs)
+            return real_move(parent, src, dst)
 
-        with patch.object(file_transaction.os, "link", side_effect=owner_creates_target):
+        with patch.object(atomic_publish, "move_exclusive", side_effect=owner_creates_target):
             with self.assertRaisesRegex(ValueError, "文件已变化"):
                 service.peer_apply(self.project, action="apply", task_slug=ident, review_token=token)
         self.assertEqual(original.read_text(), "owner original")
         self.assertEqual((self.project / "z.txt").read_text(), "owner wrote just before publication")
         self.assertEqual(service.ledger.get(ident)["status"], "ready")
         self.assertFalse(list(self.project.rglob(".tl-write-*")))
+
+    def test_creation_in_a_renamed_directory_is_never_recorded_as_success(self):
+        folder = self.project / "folder"
+        folder.mkdir()
+        (folder / "sibling").write_text("existing")
+        retired = self.project / "retired"
+
+        def edit(workspace, _options):
+            (workspace / "folder/new").write_text("new")
+            return {}
+
+        service, ident, token = self.delegate(edit)
+        real_move = atomic_publish.move_exclusive
+
+        def move_folder(parent, src, dst):
+            if dst == "new":
+                folder.rename(retired)
+                folder.mkdir()
+                (folder / "new").write_text("owner")
+            return real_move(parent, src, dst)
+
+        with patch.object(atomic_publish, "move_exclusive", side_effect=move_folder):
+            with self.assertRaisesRegex(file_transaction.RecoveryRequired, "retired/new"):
+                service.peer_apply(self.project, action="apply", task_slug=ident, review_token=token)
+        self.assertEqual((folder / "new").read_text(), "owner")
+        self.assertEqual((retired / "new").read_text(), "new")
+        self.assertEqual(service.ledger.get(ident)["status"], "ready")
+        self.assertTrue(service.peer_apply(self.project)["tasks"][0]["recovery_required"])
 
     @unittest.skipUnless(sys.platform == "darwin", "需要 Darwin 文件 ACL")
     def test_apply_rejects_acl_inherited_by_staged_file(self):

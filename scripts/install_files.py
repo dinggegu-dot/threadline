@@ -14,7 +14,9 @@ import uuid
 
 from threadline import atomic_publish
 from threadline.file_metadata import metadata_restrictions, open_regular_fd
-from threadline.file_transaction import RecoveryRequired, delete_checked_file, finish_file_exchange
+from threadline.file_transaction import (
+    RecoveryRequired, delete_checked_file, finish_file_creation, finish_file_exchange,
+)
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -224,7 +226,9 @@ def _write(root: int, parts: tuple[str, ...], data: bytes | None,
                 if expected is None:
                     atomic_publish.move_exclusive(parent, tmp, name)
                     temp_exists = False
-                    installed = os.fstat(stream.fileno())
+                    installed = finish_file_creation(
+                        parent, destination, staged, sha256(data).hexdigest(), mode, recheck_parent=recheck_parent,
+                    )
                 else:
                     atomic_publish.exchange(parent, tmp, name)
                     temp_exists = False  # 从此刻起暂存路径可能保存用户原件。
@@ -298,7 +302,7 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
                 backups[edit.parts] = (parts, saved, edit.parents)
         for edit in changes:
             mode = edit.original.mode if edit.original is not None else 0o600
-            in_flight = edit.parts
+            in_flight = edit
             installed = _write(root, edit.parts, edit.data, edit.original, mode, created, edit.parents, home=home)
             applied.append((edit, installed))
             in_flight = None
@@ -315,9 +319,18 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
         retained = set()
         if isinstance(exc, RecoveryRequired):
             failures.append(str(exc))
-            if in_flight is not None:
-                retained.add(in_flight)
-                backup = backups.get(in_flight)
+        if in_flight is not None and not any(edit is in_flight for edit, _ in applied):
+            # 发布返回时中断，不能将尚未登记的文件当成未改动，也不能用备份覆盖新编辑。
+            try:
+                current = snapshot(root, in_flight.parts)
+                unknown = (isinstance(exc, RecoveryRequired) or not isinstance(exc, Exception)
+                           or current is not None and current.data == in_flight.data)
+            except (OSError, ValueError):
+                unknown = True
+            if unknown:
+                retained.add(in_flight.parts)
+                failures.append(str(home.joinpath(*in_flight.parts)))
+                backup = backups.get(in_flight.parts)
                 if backup:
                     failures.append(f"原件备份 {home.joinpath(*backup[0])}")
         for edit, installed in reversed(applied):

@@ -421,6 +421,24 @@ class InstallPlanTest(unittest.TestCase):
                 install_local_mcp.install_all(home=self.home, hosts=["codex"])
         self.assertEqual(self.tree(), {})
 
+    def test_interruption_after_publishing_a_config_retains_its_original(self):
+        cfg = self.write(".codex/config.toml", "original = true\n")
+        publish = install_files._write
+
+        def publish_then_interrupt(root, parts, *args, **kwargs):
+            installed = publish(root, parts, *args, **kwargs)
+            if parts[-1] == cfg.name:
+                raise KeyboardInterrupt()
+            return installed
+
+        with patch.object(install_files, "_write", side_effect=publish_then_interrupt):
+            with self.assertRaisesRegex(RuntimeError, "需检查.*备份"):
+                install_local_mcp.install_all(home=self.home, hosts=["codex"])
+        self.assertNotEqual(cfg.read_text(), "original = true\n")
+        [recovery] = cfg.parent.glob("config.toml.*.recovery")
+        self.assertEqual(recovery.read_text(), "original = true\n")
+        self.assertEqual(stat.S_IMODE(recovery.stat().st_mode), 0o600)
+
     def test_late_write_failure_rolls_back_all_hosts_and_preserves_backups(self):
         cfg = self.write(".codex/config.toml", "x = true\n")
         cfg.chmod(0o640)
