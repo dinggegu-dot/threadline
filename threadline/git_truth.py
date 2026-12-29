@@ -514,7 +514,7 @@ def compute_delta_since_snapshot(
 # Dirty-Aware 隔离 Git Worktree 管理 + 带备份安全合入闭环 + 自动 GC
 # ---------------------------------------------------------------------------
 
-def _snapshot_main_dirty_digest(repo_root: Path) -> str:
+def _snapshot_main_dirty_digest(repo_root: Path, *, home: Path | None = None) -> str:
     """计算主工作区当前脏状态摘要（用于 apply 前检测主目录是否意外漂移）。"""
     st = _git(repo_root, "status", "--porcelain=v2", "--branch", "-z", "-uall")
     diff = _git(repo_root, "diff", "--binary", "HEAD")
@@ -528,7 +528,7 @@ def _snapshot_main_dirty_digest(repo_root: Path) -> str:
     for entry in st.stdout.split(b"\0"):
         if entry.startswith(b"? "):
             path = repo_root / os.fsdecode(entry[2:])
-            if not path.is_symlink() and path.is_file() and not is_forbidden_path(path):
+            if not path.is_symlink() and path.is_file() and not is_forbidden_path(path, home=home):
                 h.update((file_hash(path) or "").encode())
     return h.hexdigest()[:24]
 
@@ -757,6 +757,8 @@ def apply_worktree_changeset(
     backups_dir: Path,
     exchange_id: str,
     expected_main_dirty_digest: str = "",
+    expected_worktree_digest: str = "",
+    home: Path | None = None,
     force: bool = False,
     record_apply: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
@@ -768,11 +770,22 @@ def apply_worktree_changeset(
 
     # 1. 复算变更集并严格拒绝符号链接/越界路径
     cs = compute_worktree_changeset(wt_root, base_sha=base_sha)
+    if expected_worktree_digest and cs["digest"] != expected_worktree_digest:
+        raise ValueError("隔离试改内容已变化，请重新核对")
     if not cs["modified_or_added"] and not cs["deleted"]:
         return {"applied": False, "reason": "worktree 中无任何有效文件变更", "changeset": cs}
 
+    applied_files = cs["modified_or_added"]
+    deleted_files = cs["deleted"]
+    targets = {}
+    for rel in applied_files + deleted_files:
+        dst = checked_path(repo_root, rel)
+        if is_forbidden_path(dst, home=home):
+            raise ValueError(f"敏感路径禁止写入：{rel}")
+        targets[rel] = dst
+
     # 2. 检查主工作区自试改启动后是否发生漂移
-    curr_main_digest = _snapshot_main_dirty_digest(repo_root)
+    curr_main_digest = _snapshot_main_dirty_digest(repo_root, home=home)
     if expected_main_dirty_digest and curr_main_digest != expected_main_dirty_digest and not force:
         raise ValueError(
             "主工作区在创建隔离试改后又发生了新改动（漂移保护已拦截合入）。"
@@ -781,14 +794,11 @@ def apply_worktree_changeset(
 
     # 兼容 v4 的补丁格式，复用逐文件原子替换及失败补偿。
     with storage_lock(backups_dir):
-        if _snapshot_main_dirty_digest(repo_root) != curr_main_digest:
+        if _snapshot_main_dirty_digest(repo_root, home=home) != curr_main_digest:
             raise ValueError("合入期间主工作区已变化")
-        applied_files = cs["modified_or_added"]
-        deleted_files = cs["deleted"]
         expected = {}
         files = {}
-        for rel in applied_files + deleted_files:
-            dst = checked_path(repo_root, rel)
+        for rel, dst in targets.items():
             expected[rel] = file_hash(dst)
             original = _git(wt_root, "show", f"{base_sha}:{rel}")
             base_hash = hashlib.sha256(original.stdout).hexdigest() if not original.returncode else None
@@ -802,7 +812,7 @@ def apply_worktree_changeset(
                 files[rel] = (src, (dst if dst.exists() else src).stat().st_mode, cs["file_hashes"][rel])
             else:
                 files[rel] = (None, 0, None)
-        main_diff = _git(repo_root, "diff", "--binary", "HEAD", check=True).stdout
+        main_diff = _git(repo_root, "diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD", check=True).stdout
         scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=backups_dir))
         backup_file = None
         try:

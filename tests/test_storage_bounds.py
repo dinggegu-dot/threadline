@@ -83,10 +83,10 @@ class StorageBounds(unittest.TestCase):
         self.prepare()
         real = os.replace
 
-        def fail_b(src, dst):
-            if Path(dst) == self.ws / "b":
+        def fail_b(src, dst, **kwargs):
+            if Path(dst).name == "b":
                 raise OSError("injected second write failure")
-            real(src, dst)
+            real(src, dst, **kwargs)
 
         with patch("os.replace", side_effect=fail_b), self.assertRaises(OSError):
             self.apply()

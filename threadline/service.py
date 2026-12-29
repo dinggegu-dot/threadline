@@ -1691,6 +1691,8 @@ class BridgeService:
                 base_sha=base_sha,
                 backups_dir=self.paths.backups_dir,
                 exchange_id=ex["id"],
+                home=self.paths.home,
+                expected_worktree_digest=ex.get("worktree_digest") or "",
                 expected_main_dirty_digest=str(snap.get("main_dirty_digest") or ""),
                 force=force,
                 record_apply=lambda: self._mark_resolved(ex, "applied"),
@@ -1743,7 +1745,7 @@ class BridgeService:
         fenced_ctx, main_disk, _ = self._build_handoff_packet(ws, (), inline_focus=False, depth=norm_depth)
         safe_task, _ = redact_secrets(task)
         main_dirty_count = len(main_disk.get("dirty_files") or [])
-        main_dirty_digest = _snapshot_main_dirty_digest(repo_root)
+        main_dirty_digest = _snapshot_main_dirty_digest(repo_root, home=self.paths.home)
 
         wt_name = f"{repo_root.name}-{target}-{time.time_ns()}-{os.getpid()}"
         wt_dest = self.paths.worktrees_dir / wt_name
@@ -2979,6 +2981,8 @@ class BridgeService:
                 base_sha=str(snap.get("base_sha") or "HEAD"),
                 backups_dir=self.paths.backups_dir,
                 exchange_id=head["id"],
+                home=self.paths.home,
+                expected_worktree_digest=head.get("worktree_digest") or "",
                 expected_main_dirty_digest=str(snap.get("main_dirty_digest") or ""),
                 force=force,
                 record_apply=lambda: self._mark_resolved(head, "applied"),

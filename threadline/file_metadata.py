@@ -1,6 +1,7 @@
 """检查可由逐文件原子替换保留的本地文件元数据。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 import errno
 import os
@@ -31,7 +32,10 @@ def _mac_metadata(fd: int) -> tuple[bool, set[bytes]]:
 
     size = _libc.flistxattr(fd, None, 0, _MAC_XATTR_SHOWCOMPRESSION)
     if size < 0:
-        raise OSError(ctypes.get_errno(), "无法检查文件扩展属性")
+        reason = ctypes.get_errno()
+        if reason not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise OSError(reason, "无法检查文件扩展属性")
+        return bool(acl), set()
     if not size:
         return bool(acl), set()
     names = ctypes.create_string_buffer(size)
@@ -47,7 +51,12 @@ def metadata_restrictions(fd: int, parent: int, info: os.stat_result) -> tuple[s
         acl, attributes = _mac_metadata(fd)
         group = directory.st_gid
     else:
-        attributes = set(os.listxattr(fd))
+        try:
+            attributes = set(os.listxattr(fd))
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+            attributes = set()
         acl = any(name.startswith("system.posix_acl_") for name in attributes)
         group = directory.st_gid if directory.st_mode & stat.S_ISGID else os.getegid()
     reasons = []
@@ -87,37 +96,51 @@ def open_regular_fd(parent: int, name: str) -> int:
         raise
 
 
-def check_replaceable(path: Path) -> None:
-    """只读核对路径和现有文件的可替换性，缺失路径可在后续创建。"""
+@contextmanager
+def open_directory(path: Path):
+    """逐层打开目录，调用方以 dir_fd 完成相对路径操作。"""
     path = Path(os.path.abspath(path))
-    if sys.platform == "darwin" and len(path.parts) > 2 and path.parts[1] in ("tmp", "var"):
+    if sys.platform == "darwin" and len(path.parts) > 1 and path.parts[1] in ("tmp", "var"):
         # 接受 macOS 的系统路径别名，其余目录逐层拒绝软链。
         path = Path("/private").joinpath(*path.parts[1:])
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def check_file_metadata(fd: int, parent: int) -> os.stat_result:
+    """核对打开文件的模式和可表示的元数据。对准备发布的新 inode 也适用。"""
+    info = os.fstat(fd)
+    restrictions = metadata_restrictions(fd, parent, info)
+    if restrictions:
+        raise ValueError(f"无法安全保留文件元数据（{'、'.join(restrictions)}）")
+    return info
+
+
+def check_replaceable(path: Path) -> None:
+    """只读核对路径和现有文件的可替换性，缺失路径可在后续创建。"""
     if not path.name:
         raise ValueError(f"仅可替换普通文件：{path}")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    parent = os.open(path.anchor, flags)
     try:
-        for part in path.parts[1:-1]:
-            child = os.open(part, flags, dir_fd=parent)
-            os.close(parent)
-            parent = child
-        fd = open_regular_fd(parent, path.name)
-        try:
-            info = os.fstat(fd)
-            restrictions = metadata_restrictions(fd, parent, info)
-            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-            if (info.st_dev, info.st_ino, info.st_ctime_ns) != (
-                current.st_dev, current.st_ino, current.st_ctime_ns
-            ):
-                raise ValueError("文件在检查期间已变化")
-            if restrictions:
-                raise ValueError(f"无法安全保留文件元数据（{'、'.join(restrictions)}）")
-        finally:
-            os.close(fd)
+        with open_directory(path.parent) as parent:
+            fd = open_regular_fd(parent, path.name)
+            try:
+                info = check_file_metadata(fd, parent)
+                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                if (info.st_dev, info.st_ino, info.st_ctime_ns) != (
+                    current.st_dev, current.st_ino, current.st_ctime_ns
+                ):
+                    raise ValueError("文件在检查期间已变化")
+            finally:
+                os.close(fd)
     except FileNotFoundError:
         return
     except (OSError, ValueError) as exc:
         raise ValueError(f"{path}：{exc}") from exc
-    finally:
-        os.close(parent)
