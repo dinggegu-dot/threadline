@@ -224,6 +224,16 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual((self.sb / script.name).stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.path.read_text(), self.original)
 
+    def test_keep_destination_mode_without_claiming_a_text_merge(self):
+        self.path.chmod(0o644)
+        self.delegate()
+        self.path.chmod(0o600)
+        plan = self.preview()
+        self.assertEqual(plan["auto_merged"], [])
+        self.assertEqual(plan["preserved_permissions"], {"note": "0600"})
+        self.assertTrue(self.act("apply", review_token=plan["review_token"])["applied"])
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
     def test_new_file_permissions_are_part_of_the_verified_digest(self):
         def edit(root, _kw):
             (root / "new").write_text("file")

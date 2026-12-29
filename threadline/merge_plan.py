@@ -66,6 +66,7 @@ class MergePlan:
     modes: dict[str, int]
     conflicts: list[str]
     preserved_modes: dict[str, str]
+    auto_merged: list[str]
     commands: list[str]
     review_token: str
 
@@ -95,7 +96,7 @@ class MergePlan:
             "counts": {"added": len(added), "modified": len(modified), "deleted": len(deleted),
                        "conflicts": len(self.conflicts), "main_drift": len(self.drift)},
             "main_drifted_files": self.drift,
-            "auto_merged": sorted(set(self.targets).intersection(self.overlay, self.drift)),
+            "auto_merged": self.auto_merged,
             "preserved_permissions": self.preserved_modes,
             "verify_command_count": len(self.commands),
             "will_reverify": bool(not blocked and self.commands),
@@ -129,6 +130,7 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
     targets = []
     modes = {}
     preserved_modes = {}
+    auto_merged = []
     budget = 64 * 1024 * 1024
     for rel in sorted(touched | (set(drift) if sync else set())):
         dst = checked_path(primary, rel)
@@ -182,6 +184,8 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
             overlay[rel] = merged
             if merged == main_bytes:
                 continue
+            if main_bytes != base:
+                auto_merged.append(rel)
         targets.append(rel)
         modes[rel] = ((dst if now else src).stat().st_mode & 0o777) if incoming else 0
 
@@ -189,7 +193,11 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
     binding = [exchange_id, str(primary), cs["digest"], current, current_modes, commands, modes, conflicts,
                {p: _digest(data) for p, data in overlay.items()}]
     token = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return MergePlan(root, primary, cs, current, current_modes, drift, overlay, targets, modes, conflicts, preserved_modes, commands, token)
+    return MergePlan(
+        sandbox=root, primary=primary, changes=cs, current=current, current_modes=current_modes,
+        drift=drift, overlay=overlay, targets=targets, modes=modes, conflicts=conflicts,
+        preserved_modes=preserved_modes, auto_merged=auto_merged, commands=commands, review_token=token,
+    )
 
 
 def _excerpt(plan: MergePlan, limit: int = 6000) -> tuple[str, bool]:
