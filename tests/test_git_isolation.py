@@ -86,6 +86,47 @@ class GitIsolationTests(unittest.TestCase):
         self.assertEqual((linked / "app.py").read_bytes(), (self.repo / "app.py").read_bytes())
         self.assertEqual((snapshot(self.repo), (linked / ".git").read_bytes()), before)
 
+    def test_no_dirty_excludes_uncommitted_source_from_prompt_and_focus_attachments(self):
+        for kind in ("delegate", "elevate", "try_worktree"):
+            with self.subTest(kind=kind):
+                (self.repo / "app.py").write_text("print('synthetic_in_progress')\n")
+                (self.repo / "AGENTS.md").write_text("synthetic_local_draft")
+
+                def change(cwd, request):
+                    self.assertIn("print('v1')", (cwd / "app.py").read_text())
+                    (cwd / "app.py").write_text("done\n")
+                    return {}
+
+                driver = _ScriptedSandboxDriver("codex", [change])
+                service = BridgeService(paths=self.paths, codex_driver=driver)
+                options = dict(include_dirty=False, target_runtime="codex")
+                if kind == "delegate":
+                    ticket = service.peer_delegate(self.repo, "edit", touch_files=["app.py"],
+                                                   focus_files=[str(self.repo / "app.py")], **options)
+                elif kind == "elevate":
+                    ticket = service.peer_elevate(self.repo, "edit", frontend_files=["app.py"],
+                                                  visual_check=False, **options)
+                else:
+                    ticket = service.peer_try_in_worktree(self.repo, "edit", **options)
+                call = driver.calls[0]
+                service.peer_apply(self.repo, action="discard", task_slug=ticket["exchange_id"])
+                self.assertNotIn("synthetic_in_progress", call["prompt"])
+                self.assertNotIn("synthetic_local_draft", call["prompt"])
+                self.assertNotIn(self.repo / "app.py", call.get("extra_read_paths", ()))
+                if kind != "try_worktree":
+                    self.assertIn("print('v1')", call["prompt"])
+
+    def test_no_dirty_never_falls_back_to_an_untracked_attachment(self):
+        extra = self.repo / "draft.md"
+        extra.write_text("only a draft")
+        driver = _ScriptedSandboxDriver("codex", [lambda *_: {}])
+        service = BridgeService(paths=self.paths, codex_driver=driver)
+        with self.assertRaisesRegex(ValueError, "--no-dirty"):
+            service.peer_delegate(self.repo, "edit", focus_files=[str(extra)], include_dirty=False)
+        self.assertEqual(len(driver.calls), 0)
+        self.assertFalse(list(self.paths.worktrees_dir.iterdir()))
+        self.assertEqual(extra.read_text(), "only a draft")
+
     def test_standalone_repository_is_not_a_disposable_checkout(self):
         other = self.root / "other"
         _init_git_repo(other)

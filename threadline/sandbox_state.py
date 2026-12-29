@@ -28,7 +28,7 @@ def problem(head: dict, managed: Path) -> dict:
         except (OSError, ValueError):
             pass
         else:
-            expected = (head.get("snapshot") or {}).get("sandbox_identity")
+            expected = head.get("_locked_identity") or (head.get("snapshot") or {}).get("sandbox_identity")
             if expected is None or expected == actual:
                 return {}
     return {

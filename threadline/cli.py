@@ -26,6 +26,7 @@ COMMANDS = {
 
 
 def build_parser() -> argparse.ArgumentParser:
+    no_dirty = "Git 项目从已提交版本读取代码、规则和仓内附件，省略本地未提交改动"
     parser = argparse.ArgumentParser(
         prog="threadline",
         description="在本机连接编程助手，隔离试改，确认后再合入。",
@@ -112,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wt.add_argument("--action", choices=("run", "apply", "discard"))
     p_wt.add_argument("--exchange", dest="exchange_id")
     p_wt.add_argument("--workspace")
-    p_wt.add_argument("--no-dirty", dest="include_dirty", action="store_false", help="不带入主工作区未提交脏改动")
+    p_wt.add_argument("--no-dirty", dest="include_dirty", action="store_false", help=no_dirty)
     p_wt.add_argument("--force", action="store_true")
     p_wt.add_argument("--keep-worktree", dest="cleanup", action="store_false")
     p_wt.add_argument("--target", dest="target_runtime")
@@ -176,7 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--auto-fix", dest="auto_fix_rounds", type=int)
     p_del.add_argument("--stack-on")
     p_del.add_argument("--allow-overlap", action="store_true")
-    p_del.add_argument("--no-dirty", dest="include_dirty", action="store_false")
+    p_del.add_argument("--no-dirty", dest="include_dirty", action="store_false", help=no_dirty)
     p_del.add_argument("--bg", dest="background", action="store_true")
     p_del.add_argument("--target", dest="target_runtime")
     p_del.add_argument("--model")
@@ -219,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_elv.add_argument("--no-coop", dest="auto_coop", action="store_false")
     p_elv.add_argument("--no-visual", dest="visual_check", action="store_false")
     p_elv.add_argument("--auto-fix", dest="auto_fix_rounds", type=int)
-    p_elv.add_argument("--no-dirty", dest="include_dirty", action="store_false")
+    p_elv.add_argument("--no-dirty", dest="include_dirty", action="store_false", help=no_dirty)
     p_elv.add_argument("--bg", dest="background", action="store_true")
     p_elv.add_argument("--target", dest="target_runtime")
     p_elv.add_argument("--model")

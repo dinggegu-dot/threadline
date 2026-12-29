@@ -40,6 +40,8 @@ def build_tools(registered_runtimes: tuple[str, ...] = ("codex", "antigravity", 
     str_arr = {"type": "array", "items": {"type": "string", "minLength": 1}}
     str_opt = {"type": "string", "minLength": 1}
     bool_opt = {"type": "boolean"}
+    include_dirty = {"type": "boolean", "default": True, "description":
+                     "Git 项目默认带入未提交改动。false 从已提交版本读取代码、规则和仓内附件。"}
     timeout = {"type": "integer", "minimum": 15, "maximum": 600}
     return [
         _tool_spec(
@@ -149,7 +151,7 @@ def build_tools(registered_runtimes: tuple[str, ...] = ("codex", "antigravity", 
                 "action": {"type": "string", "enum": ["run", "apply", "discard"]},
                 "task": {"type": "string"},
                 "exchange_id": {"type": "string"},
-                "include_dirty": bool_opt,
+                "include_dirty": include_dirty,
                 "force": bool_opt,
                 "cleanup": bool_opt,
                 "target_runtime": str_opt,
@@ -274,7 +276,7 @@ def build_tools(registered_runtimes: tuple[str, ...] = ("codex", "antigravity", 
                 "auto_fix_rounds": {"type": "integer", "minimum": 0, "maximum": 2},
                 "stack_on": {"type": "string"},
                 "allow_overlap": bool_opt,
-                "include_dirty": bool_opt,
+                "include_dirty": include_dirty,
                 "background": bool_opt,
                 "target_runtime": str_opt,
                 "model": str_opt,
@@ -338,7 +340,7 @@ def build_tools(registered_runtimes: tuple[str, ...] = ("codex", "antigravity", 
                 "auto_coop": bool_opt,
                 "auto_fix_rounds": {"type": "integer", "minimum": 0, "maximum": 2},
                 "visual_check": bool_opt,
-                "include_dirty": bool_opt,
+                "include_dirty": include_dirty,
                 "background": bool_opt,
                 "target_runtime": str_opt,
                 "model": str_opt,

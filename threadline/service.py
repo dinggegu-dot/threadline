@@ -22,7 +22,7 @@ from . import (
     normalize_task_slug,
     runtime_label,
 )
-from . import recovery, sandbox_state
+from . import edit_context, recovery, sandbox_state
 from .ast_slicer import build_smart_context_slices, detect_sandbox_env_manifest
 from .config import (
     BridgePaths,
@@ -251,9 +251,12 @@ class BridgeService:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("该隔离区正在返工或收口，请稍后重试") from exc
-        if (not os.path.samestat(root.lstat(), os.fstat(fd))
+        locked = os.fstat(fd)
+        if (not os.path.samestat(root.lstat(), locked)
                 or sandbox_state.problem(head, self.paths.worktrees_dir)):
             raise ValueError("等候工单锁时隔离目录已变化，请重新核对")
+        # 旧工单没有创建时的身份记录。仅在本次资源锁有效期内使用已打开的目录身份。
+        head["_locked_identity"] = [locked.st_dev, locked.st_ino]
         current = self.ledger.resolve_delegation_head(ws, head["id"], linked_workspaces=linked)
         if current["id"] != head["id"] or current["status"] in {"applied", "undone", "discarded"}:
             raise ValueError("工单已更新或结单，请重新核对")
@@ -294,7 +297,7 @@ class BridgeService:
                     os.utime(sandbox, follow_symlinks=False)
                 else:
                     remove_isolated_sandbox(Path(sandbox_head["workspace"]), sandbox,
-                                            expected_identity=(sandbox_head.get("snapshot") or {}).get("sandbox_identity"))
+                                            expected_identity=sandbox_head["_locked_identity"])
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 detail = "未能延长隔离区保留期" if retain else "隔离区未完全清理"
                 warnings.append(f"工单已结单，{detail}，请核对：{sandbox}")
@@ -1756,7 +1759,10 @@ class BridgeService:
 
         self._run_storage_gc(ws, linked)
 
-        fenced_ctx, main_disk, _ = self._build_handoff_packet(ws, (), inline_focus=False, depth=norm_depth)
+        if include_dirty:
+            fenced_ctx, main_disk, _ = self._build_handoff_packet(ws, (), inline_focus=False, depth=norm_depth)
+        else:
+            main_disk = collect_disk_truth(ws, include_diff=False)
         safe_task, _ = redact_secrets(task)
         main_dirty_count = len(main_disk.get("dirty_files") or [])
         main_dirty_digest = _snapshot_main_dirty_digest(repo_root, home=self.paths.home)
@@ -1769,6 +1775,12 @@ class BridgeService:
 
         sandbox_identity = sandbox_state.identity(wt_path)
         _resources.callback(remove_isolated_sandbox, repo_root, wt_path, expected_identity=sandbox_identity)
+        if not include_dirty:
+            # 旧版交接包包含主目录差异和历史。只使用提交版本时不自动附带这类资料。
+            rules = extract_live_agents_digest(wt_path / ws.relative_to(repo_root), home=self.paths.home)
+            fenced_ctx = fence_untrusted_history(
+                f"本次使用已提交的版本 {base_sha}。\n" + (rules["excerpt"] if rules else "")
+            )
         prompt = (
             f"你正在隔离的 Git Worktree（{wt_path}）中为用户的项目试改一个可对比版本（档位={norm_depth}）。"
             "你的改动绝对不会影响用户主工作区，用户将在审阅 Diff 后决定是否一键合入。\n\n"
@@ -2307,8 +2319,6 @@ class BridgeService:
         max_auto = max(0, min(2, int(auto_fix_rounds)))
         linked = self._linked_for(ws)
         extras = validate_extra_read_paths(focus_files, home=self.paths.home)
-        images = tuple(p for p in extras if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES)
-
         target = self._resolve_target(
             target_runtime,
             ws,
@@ -2438,19 +2448,20 @@ class BridgeService:
         provisional.callback(remove_isolated_sandbox, ws, sb_root, expected_identity=sandbox_identity)
 
         # 组装 5+3 高信噪比《施工契约》
-        disk = collect_disk_truth(ws, extra_read_paths=(*linked, *extras), max_diff_chars=3600)
+        context = edit_context.for_edit(ws, sb_meta, extras)
+        images = tuple(p for p in context.focus if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES)
         slices_txt, inlined_manifest = build_smart_context_slices(
-            ws,
-            focus_files=extras,
+            context.workspace,
+            focus_files=context.focus,
             touch_files=clean_touch,
             must_reuse=clean_reuse,
-            dirty_files=disk.get("dirty_files") or [],
-            git_root=git_root,
+            dirty_files=context.dirty,
+            git_root=context.git_root,
             home=self.paths.home,
             max_total_chars=28000 if norm_depth == "fast" else 40000,
             max_file_chars=15000 if norm_depth == "fast" else 20000,
         )
-        agents_digest = extract_live_agents_digest(ws, home=self.paths.home, max_chars=2400)
+        agents_digest = extract_live_agents_digest(context.workspace, home=self.paths.home, max_chars=2400)
         pins = self.ledger.list_pins(ws, linked_workspaces=linked, scope="all", limit=15)
         env_manifest = detect_sandbox_env_manifest(
             sb_root,
@@ -2541,7 +2552,7 @@ class BridgeService:
             )
             chosen_schema = DELEGATE_CODE_SCHEMA
 
-        all_ro_extras = self._driver_extra_read_paths(target, linked, extras)
+        all_ro_extras = self._driver_extra_read_paths(target, edit_context.related_for_edit(sb_meta, linked), context.focus)
         supervised = run_supervised_rounds(
             self.drivers[target], self.paths.home,
             target=target,
@@ -2792,7 +2803,7 @@ class BridgeService:
             output_mode=norm_mode,
             model=model,
             depth=norm_depth,
-            extra_read_paths=self._driver_extra_read_paths(target, linked, ()),
+            extra_read_paths=self._driver_extra_read_paths(target, edit_context.related_for_edit(sb_meta, linked), ()),
             image_paths=(),
             initial_resume_sid=resume_sid,
             touch_files=effective_touch,
@@ -3200,17 +3211,17 @@ class BridgeService:
         target_images = before_shots if can_target_see_images else ()
 
         # 2. 组装主创接管上下文（不传死板样式指令，赋予完整重构权 + 注入 350 字 UI/UX 硬标尺）
-        disk = collect_disk_truth(ws, max_diff_chars=2800)
+        context = edit_context.for_edit(ws, sb_meta)
         slices_txt, inlined_manifest = build_smart_context_slices(
-            ws,
+            context.workspace,
             touch_files=clean_front,
-            dirty_files=disk.get("dirty_files") or [],
-            git_root=git_root,
+            dirty_files=context.dirty,
+            git_root=context.git_root,
             home=self.paths.home,
             max_total_chars=26000,
             max_file_chars=14000,
         )
-        agents_digest = extract_live_agents_digest(ws, home=self.paths.home, max_chars=2000)
+        agents_digest = extract_live_agents_digest(context.workspace, home=self.paths.home, max_chars=2000)
         env_manifest = detect_sandbox_env_manifest(
             sb_root,
             hydrated_links=sb_meta.get("hydrated_links") or [],

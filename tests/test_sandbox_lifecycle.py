@@ -99,6 +99,17 @@ class LifecycleTests(unittest.TestCase):
 
     def test_a_replacement_during_close_is_retained_and_reported(self):
         self.start()
+        self.assert_replacement_is_kept()
+
+    def test_pre_upgrade_ticket_binds_identity_when_opened(self):
+        self.start()
+        snap = self.svc.ledger.get(self.ident)["snapshot"]
+        snap.pop("sandbox_identity")
+        with sqlite3.connect(self.paths.ledger_db) as db:
+            db.execute("UPDATE exchanges SET snapshot_json=? WHERE id=?", (json.dumps(snap), self.ident))
+        self.assert_replacement_is_kept()
+
+    def assert_replacement_is_kept(self):
         update = self.svc.ledger.update_exchange_status
 
         def move_after_status_change(*args, **kwargs):
