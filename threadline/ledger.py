@@ -1,4 +1,4 @@
-"""本机共享多软件协同账本（0600 严格私有 SQLite，v4 索引加速与 FTS5 检索）。
+"""本机共享多软件协同账本（0600 严格私有 SQLite，项目索引与字面检索）。
 
 承载六大跨软件通用状态（无损向后兼容 v2/v3 已有账本记录）：
 1. exchanges：跨端审计 / 优化 / 多轮追问（含 snapshot_json 支持增量 Delta Diff）/ 并发会诊 / 隔离试改；
@@ -24,11 +24,13 @@ from typing import Any, Callable, Iterable
 import uuid
 
 from .config import SAFE_ALIAS_RE, canonical_project_key, fast_git_root
+from .history_match import LiteralQuery, ascii_fold_suffices
 
 
 GLOBAL_PROJECT_KEY = "__global__"
 VALID_PIN_CATEGORIES = ("constraint", "decision", "milestone", "note")
 VALID_SCOPES = ("project", "global")
+_BUSY_SECONDS = 5
 
 # 部分索引与查询使用同一条件，工单元数据查询无需读取大段模型响应。
 _DELEGATION_SQL = "kind IN ('delegate', 'iterate', 'try_worktree', 'elevate') AND worktree_path != ''"
@@ -145,6 +147,7 @@ _EXCHANGE_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("verify_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("undo_bundle_path", "TEXT NOT NULL DEFAULT ''"),
     ("auto_fix_used", "INTEGER NOT NULL DEFAULT 0"),
+    ("response_ascii_fold", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _JOB_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -183,7 +186,7 @@ def _safe_project_key(raw_ws: str, scope: str = "project") -> str:
         return GLOBAL_PROJECT_KEY
     try:
         return canonical_project_key(Path(raw_ws))
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         return str(raw_ws)
 
 
@@ -206,12 +209,14 @@ def _make_group_authorizer(group: tuple[Path, ...]) -> Callable[[str], bool]:
     memo: dict[str, bool] = {}
 
     def _check(record_ws_raw: str) -> bool:
+        if not isinstance(record_ws_raw, str) or not record_ws_raw.startswith("/"):
+            return False
         hit = memo.get(record_ws_raw)
         if hit is not None:
             return hit
         try:
             rec_ws = Path(record_ws_raw).resolve()
-        except OSError:
+        except (OSError, ValueError, RuntimeError):
             memo[record_ws_raw] = False
             return False
         rec_git = fast_git_root(rec_ws)
@@ -244,20 +249,23 @@ def _group_project_keys(group: tuple[Path, ...], *, include_global: bool = False
 
 
 class BridgeLedger:
-    """线程安全的本地 0600 SQLite 多端协同账本（带 project_key 索引与 FTS5 加速）。"""
+    """线程安全的本地 0600 SQLite 多端协同账本（按项目键查询）。"""
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path).expanduser().resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(self.db_path.parent, 0o700)
-        self._fts_enabled = False
         self._init_db()
 
     def _ensure_private_permissions(self) -> None:
         """原子创建并强制核验账本主库及 SQLite 辅助文件权限严格为 0600，不达标则拒绝写入。"""
         if not self.db_path.exists():
-            fd = os.open(str(self.db_path), os.O_CREAT | os.O_RDWR, 0o600)
-            os.close(fd)
+            try:
+                fd = os.open(str(self.db_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            except FileExistsError:
+                pass  # 并发首次打开时，已有另一连接创建此文件。
+            else:
+                os.close(fd)
         os.chmod(self.db_path, 0o600)
         actual = stat.S_IMODE(self.db_path.stat().st_mode)
         if actual != 0o600:
@@ -271,10 +279,25 @@ class BridgeLedger:
 
     def _connect(self) -> sqlite3.Connection:
         self._ensure_private_permissions()
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=_BUSY_SECONDS)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
         return conn
+
+    @staticmethod
+    def _enable_wal(conn: sqlite3.Connection) -> None:
+        # 从普通日志切换为 WAL 需要独占锁，多个首次连接之间的锁升级可能直接失败。
+        deadline = time.monotonic() + _BUSY_SECONDS
+        pause = 0.005
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                return
+            except sqlite3.OperationalError as exc:
+                remaining = deadline - time.monotonic()
+                if str(exc) != "database is locked" or remaining <= 0:
+                    raise
+                time.sleep(min(remaining, pause))
+                pause = min(0.1, pause * 2)
 
     def _migrate_table(self, conn: sqlite3.Connection, table: str, migrations: tuple[tuple[str, str], ...]) -> None:
         existing_cols = {
@@ -288,9 +311,10 @@ class BridgeLedger:
     def _init_db(self) -> None:
         conn = self._connect()
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            self._enable_wal(conn)
             conn.execute("PRAGMA synchronous=NORMAL")
-            conn.executescript(_SCHEMA_SQL)
+            # 在检查旧列之前持有 SQLite 写锁。多宿主首次同时启动时，后到者需看到前一次完整迁移。
+            conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_SQL)
             self._migrate_table(conn, "exchanges", _EXCHANGE_MIGRATIONS)
             self._migrate_table(conn, "project_pins", _PIN_MIGRATIONS)
             self._migrate_table(conn, "inbox_messages", _INBOX_MIGRATIONS)
@@ -325,33 +349,10 @@ class BridgeLedger:
                     [(_normalize_pin_slug(str(r["title"])), str(r["id"])) for r in missing_slugs],
                 )
 
-            # 尝试启用 SQLite FTS5 全文索引（用于毫秒级历史检索，缺失时优雅降级）
-            try:
-                conn.execute(
-                    """
-                    CREATE VIRTUAL TABLE IF NOT EXISTS ledger_fts USING fts5(
-                        doc_id UNINDEXED,
-                        doc_type UNINDEXED,
-                        project_key UNINDEXED,
-                        content,
-                        tokenize = 'unicode61'
-                    )
-                    """
-                )
-                self._fts_enabled = True
-                fts_cnt = conn.execute("SELECT COUNT(*) FROM ledger_fts").fetchone()[0]
-                ex_cnt = conn.execute("SELECT COUNT(*) FROM exchanges").fetchone()[0]
-                if fts_cnt == 0 and ex_cnt > 0:
-                    for r in conn.execute("SELECT id, project_key, task, dissatisfaction, summary, response_json FROM exchanges"):
-                        blob = f"{r['task']} {r['dissatisfaction']} {r['summary']} {r['response_json']}"
-                        conn.execute(
-                            "INSERT INTO ledger_fts (doc_id, doc_type, project_key, content) VALUES (?, 'exchange', ?, ?)",
-                            (r["id"], r["project_key"], blob),
-                        )
-            except sqlite3.Error:
-                self._fts_enabled = False
-
             conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            raise
         finally:
             conn.close()
         self._ensure_private_permissions()
@@ -431,8 +432,8 @@ class BridgeLedger:
                     sandbox_mode, task, dissatisfaction, summary,
                     response_json, evidence_json, worktree_path, worktree_digest, status,
                     parent_exchange_id, round_index, resumed_from_session, snapshot_json,
-                    task_slug, spec_json, verify_json, undo_bundle_path, auto_fix_used
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    task_slug, spec_json, verify_json, undo_bundle_path, auto_fix_used, response_ascii_fold
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ex_id, ts, iso, ws_str, proj_key, kind,
@@ -442,17 +443,9 @@ class BridgeLedger:
                     worktree_path, worktree_digest, status,
                     parent_exchange_id, int(round_index), resumed_from_session, snap_str,
                     str(task_slug or ""), spec_str, ver_str, str(undo_bundle_path or ""), int(auto_fix_used),
+                    ascii_fold_suffices(resp_str),
                 ),
             )
-            if self._fts_enabled:
-                try:
-                    blob = f"{task_slug} {task} {dissatisfaction} {summary} {resp_str}"
-                    conn.execute(
-                        "INSERT INTO ledger_fts (doc_id, doc_type, project_key, content) VALUES (?, 'exchange', ?, ?)",
-                        (ex_id, proj_key, blob),
-                    )
-                except sqlite3.Error:
-                    pass
             conn.commit()
         finally:
             conn.close()
@@ -845,38 +838,51 @@ class BridgeLedger:
         *,
         linked_workspaces: Iterable[Path] = (),
         limit: int = 6,
+        summary_only: bool = False,
     ) -> list[dict[str, Any]]:
-        q = query.strip()
-        if not q:
+        """按字面子串搜索。先复核工作区授权，再计数，避免命中被不相干的近期记录挤掉。"""
+        needle = LiteralQuery(query)
+        if not needle.text or limit <= 0:
             return []
-        q_low = q.casefold()
         group = self._workspace_group(workspace, linked_workspaces)
         pkeys = _group_project_keys(group, include_global=False)
         is_auth = _make_group_authorizer(group)
         placeholders = ",".join("?" for _ in pkeys)
-
-        # 1. 优先尝试 SQLite FTS5（对英文/分词词条极速），同时兜底 SQLite LIKE 支持中文子串精准匹配
+        columns = (
+            "id, workspace, parent_exchange_id, round_index, created_iso, kind, source_runtime, "
+            "target_runtime, summary, task, status, task_slug" if summary_only else "*"
+        )
+        # 5.1 记录及需要 Unicode 折叠的回复走保守路径，不重写已有记录。
+        pattern = needle.response_pattern()
+        response_match = "tl_response(response_json)"
+        params: list[Any] = []
+        if pattern is not None:
+            response_match = ("CASE WHEN response_ascii_fold THEN response_json LIKE ? ESCAPE '!' "
+                              "ELSE tl_response(response_json) END")
+            params.append(pattern)
+        # CASE 在首个命中处停止。仅在前几项不匹配时才读取大段回复。
+        sql = (
+            f"SELECT {columns}, CASE "
+            "WHEN tl_contains(id) THEN 'id' "
+            "WHEN tl_contains(task_slug) THEN 'task_slug' "
+            "WHEN tl_contains(task) THEN 'task' "
+            "WHEN tl_contains(summary) THEN 'summary' "
+            "WHEN tl_contains(dissatisfaction) THEN 'dissatisfaction' "
+            f"WHEN {response_match} THEN 'response' END AS matched_field "
+            f"FROM exchanges WHERE project_key IN ({placeholders}) "
+            "AND matched_field IS NOT NULL AND tl_authorized(workspace) "
+            "ORDER BY created_at DESC, rowid ASC LIMIT ?"
+        )
         hits: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
         conn = self._connect()
         try:
-            like_pat = f"%{q}%"
-            rows = conn.execute(
-                f"SELECT * FROM exchanges WHERE project_key IN ({placeholders}) "
-                "AND (task LIKE ? OR summary LIKE ? OR dissatisfaction LIKE ? OR response_json LIKE ?) "
-                "ORDER BY created_at DESC LIMIT ?",
-                (*pkeys, like_pat, like_pat, like_pat, like_pat, max(limit * 4, 24)),
-            ).fetchall()
-            for r in rows:
-                if r["id"] in seen_ids or not is_auth(r["workspace"]):
-                    continue
-                item = self._row_to_dict(r)
-                blob = f"{item['task']} {item['dissatisfaction']} {item['summary']} {json.dumps(item['response'], ensure_ascii=False)}".casefold()
-                if q_low in blob:
-                    seen_ids.add(r["id"])
-                    hits.append(item)
-                    if len(hits) >= limit:
-                        break
+            conn.create_function("tl_contains", 1, needle.matches)
+            conn.create_function("tl_response", 1, needle.matches_response)
+            conn.create_function("tl_authorized", 1, is_auth)
+            for row in conn.execute(sql, [*params, *pkeys, limit]):
+                item = dict(row) if summary_only else self._row_to_dict(row)
+                item["matched_field"] = row["matched_field"]
+                hits.append(item)
         finally:
             conn.close()
         return hits
@@ -1071,8 +1077,12 @@ class BridgeLedger:
         include_inactive: bool = False,
         scope: str = "all",
         limit: int = 30,
+        query: str | None = None,
     ) -> list[dict[str, Any]]:
         """利用 project_key 索引毫秒级过滤活跃共识（自动排除已过 TTL 条目），按 constraint > decision > milestone > note 排序。"""
+        needle = LiteralQuery(query) if query is not None else None
+        if limit <= 0 or (needle and not needle.text):
+            return []
         group = self._workspace_group(workspace, linked_workspaces)
         include_global = scope in ("all", "global")
         if scope == "global":
@@ -1090,6 +1100,9 @@ class BridgeLedger:
             where_parts.append("(expires_at = 0 OR expires_at > ?)")
             params.append(now)
 
+        if needle:
+            where_parts.append("(tl_contains(title) OR tl_contains(content) OR tl_contains(slug))")
+
         sql = (
             f"SELECT * FROM project_pins WHERE {' AND '.join(where_parts)} "
             "ORDER BY CASE category "
@@ -1098,11 +1111,13 @@ class BridgeLedger:
             "  WHEN 'milestone' THEN 2 "
             "  ELSE 3 END ASC, "
             "CASE scope WHEN 'project' THEN 0 ELSE 1 END ASC, "
-            "created_at DESC"
+            "created_at DESC, id DESC"
         )
         conn = self._connect()
         out: list[dict[str, Any]] = []
         try:
+            if needle:
+                conn.create_function("tl_contains", 1, needle.matches)
             for r in conn.execute(sql, params):
                 row_scope = r["scope"] if "scope" in r.keys() else "project"
                 if row_scope == "global" or is_auth(r["workspace"]):
