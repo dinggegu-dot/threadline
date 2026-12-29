@@ -21,6 +21,7 @@ import tempfile
 import time
 from typing import Any, Iterable
 
+from .file_clone import copy_entry_cow as _copy_entry_cow
 from .file_transaction import (RecoveryRequired, checked_path, commit_files, file_hash,
                                remove_empty_dirs, storage_lock)
 from .config import (FORBIDDEN_HOME_SUBPATHS, atomic_write_private_json, is_forbidden_path,
@@ -37,7 +38,6 @@ SANDBOX_INTERNAL_NAMES = frozenset({
     ".threadline-baseline",
 })
 _SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
-_CP_BIN = Path("/bin/cp")
 
 _HYDRATABLE_DIR_PATTERNS = (".venv*", "venv", "node_modules")
 _STAGING_SKIP_NAMES = frozenset({
@@ -156,21 +156,6 @@ def _capture_flat_tree_hashes(
             except FileNotFoundError:
                 continue
     return out
-
-
-def _copy_entry_cow(src: Path, dst: Path) -> None:
-    """优先使用 macOS APFS `cp -c` 零拷贝克隆单文件，失败或非 APFS 文件系统时回退 shutil.copy2。"""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "darwin" and _CP_BIN.is_file():
-        res = subprocess.run(
-            [str(_CP_BIN), "-p", "-c", str(src), str(dst)],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        if res.returncode == 0 and dst.is_file():
-            return
-    shutil.copy2(src, dst)
 
 
 def _seal_path(root: Path) -> Path:
