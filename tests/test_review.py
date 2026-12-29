@@ -235,3 +235,59 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "验收"):
             self.act("apply", force=True)
         self.assertFalse((self.ws / "new").exists())
+
+    def test_reviewed_apply_repeats_commands_even_on_clean_primary(self):
+        with patch("threadline.supervision.run_isolated_verify_cmds", return_value={"passed": True}):
+            self.delegate(verify_cmds=["test -f note"])
+        current = self.preview()
+        self.assertTrue(current["will_reverify"])
+        self.assertEqual(current["main_drifted_files"], [])
+        with patch.object(sandbox, "run_isolated_verify_cmds", return_value={"passed": False}) as verify:
+            self.assertFalse(self.act("apply", review_token=current["review_token"])["applied"])
+        verify.assert_called_once()
+        self.assertEqual(self.path.read_text(), self.original)
+
+    def test_unrelated_file_can_become_directory_without_impeding_simple_merge(self):
+        docs = self.ws / "docs"
+        docs.write_text("original")
+        self.delegate()
+        docs.unlink()
+        docs.mkdir()
+        (docs / "README.md").write_text("mine")
+        plan = self.preview()
+        result = self.act("apply", review_token=plan["review_token"])
+        self.assertEqual(result["applied_files"], ["note"])
+        self.assertEqual((docs / "README.md").read_text(), "mine")
+
+    def test_reverification_uses_existing_destination_permissions(self):
+        self.path.chmod(0o644)
+
+        def executable(root, kwargs):
+            self.change(root, kwargs)
+            (root / "note").chmod(0o755)
+            return {}
+        self.driver.step_handlers = [executable]
+        with patch("threadline.supervision.run_isolated_verify_cmds", return_value={"passed": True}):
+            self.delegate(verify_cmds=["test -x note"])
+        plan = self.preview()
+        self.assertEqual(plan["preserved_permissions"], {"note": "0644"})
+
+        def verify(root, *args, **kwargs):
+            self.assertEqual((root / "note").stat().st_mode & 0o777, 0o644)
+            return {"passed": False}
+        with patch.object(sandbox, "run_isolated_verify_cmds", side_effect=verify):
+            self.assertFalse(self.act("apply", review_token=plan["review_token"])["applied"])
+        self.assertEqual((self.sb / "note").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(self.path.read_text(), self.original)
+
+    def test_undo_does_not_undo_a_manual_permission_change(self):
+        self.path.chmod(0o644)
+        self.delegate()
+        self.act("apply")
+        self.path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "权限"):
+            self.act("undo")
+        self.assertTrue(self.act("list")["tasks"][0]["can_undo"])
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.path.chmod(0o644)
+        self.assertTrue(self.act("undo")["undone"])

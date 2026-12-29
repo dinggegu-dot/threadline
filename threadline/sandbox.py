@@ -896,6 +896,7 @@ def pre_rebase_and_apply_sandbox(
     current_modes: dict[str, int] = {}
     current = _capture_flat_tree_hashes(primary, ignore_rels=hydrated, home=home, modes=current_modes)
     plan = build_plan(root, meta, cs, current, current_modes, exchange_id=exchange_id, home=home,
+                      check_locks=bool((contract or {}).get("verbatim_locks")),
                       commands=[cmd.strip() for cmd in verify_cmds if cmd.strip()], force=force)
     if review_token is not None and review_token != plan.review_token:
         raise ValueError("预览已过期或与当前工单不符。请重新 preview 并确认最新改动。")
@@ -915,7 +916,8 @@ def pre_rebase_and_apply_sandbox(
 
     report = None
     with prepared_sources(plan) as sources:
-        if plan.drift and not force and plan.commands:
+        # 经预览确认的合入始终复验，覆盖只读依赖等未纳入普通文件快照的变化。
+        if (plan.drift or plan.preserved_modes or review_token is not None) and not force and plan.commands:
             with verification_overlay(plan, sources):
                 before = compute_sandbox_changeset(root, meta, max_diff_chars=0)["digest"]
                 report = run_isolated_verify_cmds(
@@ -988,6 +990,7 @@ def _commit_plan(plan: MergePlan, sources: dict[str, Path | None], meta: dict, b
                 "existed_before": {r: {"sha256": h, "mode": m} for r, (_, m, h) in saved.items() if h},
                 "added_by_apply": [r for r in applied_files if expected[r] is None],
                 "post_apply_hashes": {r: files[r][2] for r in applied_files},
+                "post_apply_modes": {r: files[r][1] & 0o777 for r in applied_files},
                 "deleted_files": deleted_files,
                 "created_dirs": sorted(created_dirs, key=lambda x: len(Path(x).parts)),
             })
@@ -1044,6 +1047,9 @@ def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: boo
         raise ValueError(f"拒绝跨项目执行撤回：备份归属 {primary_root}，当前工作区 {ws_resolved}")
 
     post_hashes: dict[str, str] = dict(manifest.get("post_apply_hashes") or {})
+    post_modes = manifest.get("post_apply_modes")
+    if post_modes is not None and set(post_modes) != set(post_hashes):
+        raise ValueError("备份权限清单不完整")
     files = {}
     expected = {}
     restored_files = []
@@ -1063,6 +1069,9 @@ def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: boo
         current = file_hash(checked_path(primary_root, rel))
         if not force and current != post_hashes.get(rel):
             raise ValueError(f"合入后文件已修改，拒绝覆盖撤回：{rel}")
+        if not force and current is not None and post_modes is not None:
+            if stat.S_IMODE(checked_path(primary_root, rel).stat().st_mode) != post_modes[rel]:
+                raise ValueError(f"合入后文件权限已修改，拒绝覆盖撤回：{rel}")
         expected[rel] = current
 
     scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=bundle.parent))

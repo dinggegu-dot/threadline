@@ -65,6 +65,7 @@ class MergePlan:
     targets: list[str]
     modes: dict[str, int]
     conflicts: list[str]
+    preserved_modes: dict[str, str]
     commands: list[str]
     review_token: str
 
@@ -94,9 +95,10 @@ class MergePlan:
             "counts": {"added": len(added), "modified": len(modified), "deleted": len(deleted),
                        "conflicts": len(self.conflicts), "main_drift": len(self.drift)},
             "main_drifted_files": self.drift,
-            "auto_merged": sorted(set(self.targets).intersection(self.overlay)),
+            "auto_merged": sorted(set(self.targets).intersection(self.overlay, self.drift)),
+            "preserved_permissions": self.preserved_modes,
             "verify_command_count": len(self.commands),
-            "will_reverify": bool(not blocked and self.drift and self.commands),
+            "will_reverify": bool(not blocked and self.commands),
             "diff_evidence": fence_untrusted_history(diff),
             "diff_incomplete": omitted,
             "next_action": "confirm_apply" if not blocked else "iterate" if self.targets or self.conflicts else "discard",
@@ -110,7 +112,7 @@ class MergePlan:
 
 def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
                current_modes: dict[str, int], *,
-               exchange_id: str, commands: list[str], home: Path, force: bool) -> MergePlan:
+               exchange_id: str, commands: list[str], home: Path, force: bool, check_locks: bool) -> MergePlan:
     """先检查路径和基线，再计算实际会写入的字节。不运行项目命令。"""
     primary = Path(meta["primary_root"]).resolve(strict=True)
     original = meta["main_baseline_hashes"]
@@ -118,19 +120,24 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
     original_modes = meta.get("main_baseline_modes", current_modes)
     drift = sorted(rel for rel in original.keys() | current.keys()
                    if original.get(rel) != current.get(rel) or original_modes.get(rel) != current_modes.get(rel))
-    if not force and len(drift) > 300:
+    # 无复验和锁定原文时，无关文件只参与确认版本，不在沙箱复刻。
+    sync = bool(not force and (commands or check_locks))
+    if sync and len(drift) > 300:
         raise ValueError("主目录变化超过 300 个文件，请重新派单")
     overlay: dict[str, bytes | None] = {}
     conflicts = []
     targets = []
     modes = {}
+    preserved_modes = {}
     budget = 64 * 1024 * 1024
-    for rel in sorted(touched | (set() if force else set(drift))):
+    for rel in sorted(touched | (set(drift) if sync else set())):
         dst = checked_path(primary, rel)
         src = checked_path(root, rel)
         if is_forbidden_path(dst, home=home):
             raise ValueError(f"敏感路径禁止写入：{rel}")
         now = current.get(rel)
+        if (dst.is_dir() or src.is_dir()) and rel in drift:
+            raise ValueError(f"主目录文件和目录类型已互换，无法安全同步：{rel}。请按当前主目录重新派单。")
         if file_hash(dst) != now:
             raise ValueError(f"主目录文件未纳入扫描或已变化：{rel}")
         incoming = cs["file_hashes"].get(rel)
@@ -142,9 +149,15 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
                 base = _base_bytes(root, meta, rel)
                 if _digest(base) != original.get(rel):
                     raise ValueError(f"隔离基线未包含派单时的主目录原件，拒绝覆盖：{rel}")
-            if now == incoming:
-                if now is not None and not force and original_modes.get(rel) != current_modes[rel]:
+            # 既有原件保留权限。命令也必须在将要写回的权限下通过。
+            if now and incoming and (src.stat().st_mode & 0o777) != current_modes[rel]:
+                preserved_modes[rel] = format(current_modes[rel], "04o")
+                if sync and commands:
+                    budget -= src.stat().st_size
+                    if budget < 0:
+                        raise ValueError("同步文件内容超过 64 MiB，请重新派单")
                     overlay[rel] = _read_checked(src, incoming)
+            if now == incoming:
                 continue
         if not force and rel in drift:
             budget -= dst.stat().st_size if now is not None else 0
@@ -176,7 +189,7 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
     binding = [exchange_id, str(primary), cs["digest"], current, current_modes, commands, modes, conflicts,
                {p: _digest(data) for p, data in overlay.items()}]
     token = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return MergePlan(root, primary, cs, current, current_modes, drift, overlay, targets, modes, conflicts, commands, token)
+    return MergePlan(root, primary, cs, current, current_modes, drift, overlay, targets, modes, conflicts, preserved_modes, commands, token)
 
 
 def _excerpt(plan: MergePlan, limit: int = 6000) -> tuple[str, bool]:
