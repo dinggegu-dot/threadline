@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .file_clone import copy_entry_cow as _copy_entry_cow
 from .file_transaction import (RecoveryRequired, checked_path, commit_files, file_hash,
@@ -880,6 +880,7 @@ def pre_rebase_and_apply_sandbox(
     preview: bool = False,
     review_token: str | None = None,
     contract: dict[str, Any] | None = None,
+    record_apply: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """preview 仅计算计划。真正写入时从磁盘重新计算，不信任上一次预览。"""
     if (preview and force) or (review_token is not None and (preview or force)):
@@ -932,11 +933,12 @@ def pre_rebase_and_apply_sandbox(
                         "pre_rebased_files": plan.drift, "verify_report": report,
                         "reason": "合体测试未通过。主目录未改动，已撤销临时同步。请根据测试结果返工。",
                     }
-        return _commit_plan(plan, sources, meta, backups_dir, task_slug, exchange_id, home, force, report)
+        return _commit_plan(plan, sources, meta, backups_dir, task_slug, exchange_id, home, force, report, record_apply)
 
 
 def _commit_plan(plan: MergePlan, sources: dict[str, Path | None], meta: dict, backups_dir: Path,
-                 task_slug: str, exchange_id: str, home: Path, force: bool, report: dict | None) -> dict:
+                 task_slug: str, exchange_id: str, home: Path, force: bool, report: dict | None,
+                 record_apply: Callable[[str], None] | None) -> dict:
     # 锁内只做最后一次复查、备份和写回，避免慢测试阻塞其他工单。
     sb_root, primary_root = plan.sandbox, plan.primary
     hydrated_rels = {link["rel_path"] for link in meta["hydrated_links"]}
@@ -997,7 +999,9 @@ def _commit_plan(plan: MergePlan, sources: dict[str, Path | None], meta: dict, b
 
         try:
             files_store.mkdir(mode=0o700)
-            commit_files(primary_root, files, files_store, expected, write_manifest)
+            commit_files(primary_root, files, files_store, expected, write_manifest,
+                         expected_modes=plan.current_modes,
+                         after_write=(lambda: record_apply(str(bundle_dir))) if record_apply else None)
         except RecoveryRequired:
             (bundle_dir / ".recovery-required").touch(mode=0o600)
             raise
@@ -1023,6 +1027,8 @@ def undo_applied_bundle(
     *,
     force: bool = False,
     consume_bundle: bool = True,
+    record_undo: Callable[[], None] | None = None,
+    expected_exchange_id: str | None = None,
 ) -> dict[str, Any]:
     """根据 0600 逐文件原件备份包无损撤回已合入工单（默认校验合入后文件未被二次手改覆写）。"""
     raw = Path(undo_bundle_path).expanduser()
@@ -1030,14 +1036,17 @@ def undo_applied_bundle(
         raise ValueError("非法撤回目录")
     bundle = raw.resolve(strict=True)
     with storage_lock(bundle.parent):
-        return _undo_locked(workspace, bundle, force, consume_bundle)
+        return _undo_locked(workspace, bundle, force, consume_bundle, record_undo, expected_exchange_id)
 
 
-def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: bool) -> dict[str, Any]:
+def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: bool,
+                 record_undo: Callable[[], None] | None, expected_exchange_id: str | None) -> dict[str, Any]:
     manifest_file = bundle / "manifest.json"
     if manifest_file.is_symlink() or not manifest_file.is_file():
         raise ValueError(f"未找到有效的撤回备份清单：{manifest_file}")
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    if expected_exchange_id and manifest.get("exchange_id") != expected_exchange_id:
+        raise ValueError("撤回备份与工单 ID 不匹配")
     primary_root = Path(str(manifest["primary_root"])).resolve(strict=True)
 
     ws_resolved = workspace.expanduser().resolve()
@@ -1076,18 +1085,23 @@ def _undo_locked(workspace: Path, bundle: Path, force: bool, consume_bundle: boo
 
     scratch = Path(tempfile.mkdtemp(prefix=".rollback-", dir=bundle.parent))
     try:
-        commit_files(primary_root, files, scratch, expected)
+        commit_files(primary_root, files, scratch, expected, expected_modes=None if force else post_modes,
+                     after_write=record_undo)
     except RecoveryRequired:
         raise
     except BaseException:
         shutil.rmtree(scratch)
         raise
-    shutil.rmtree(scratch)
+    warnings = []
+    for directory in ([scratch, bundle] if consume_bundle else [scratch]):
+        try:
+            shutil.rmtree(directory)
+        except OSError:
+            warnings.append(f"撤回已完成，未能删除备份目录：{directory}")
     remove_empty_dirs(primary_root, manifest.get("created_dirs", []))
-    if consume_bundle:
-        shutil.rmtree(bundle)
 
     return {
+        **({"cleanup_warnings": warnings} if warnings else {}),
         "undone": True,
         "bundle_cleaned": bool(consume_bundle and not bundle.exists()),
         "task_slug": manifest.get("task_slug", ""),

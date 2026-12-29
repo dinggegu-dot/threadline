@@ -9,6 +9,8 @@ from functools import wraps
 import json
 import os
 from pathlib import Path
+import sqlite3
+import subprocess
 import time
 from typing import Any
 
@@ -374,6 +376,36 @@ class BridgeService:
         if current["id"] != head["id"] or current["status"] in {"applied", "undone", "discarded"}:
             raise ValueError("工单已更新或结单，请重新核对")
         return root.resolve()
+
+    def _mark_resolved(self, head: dict, status: str, bundle: str = "") -> None:
+        if not self.ledger.update_exchange_status(
+            head["id"], status, undo_bundle_path=bundle, expected_status=head["status"],
+            task_slug=head.get("task_slug") or "", project_key=head.get("project_key") or "",
+        ):
+            raise ValueError("工单状态已变化，请重新核对")
+
+    def _finish_transition(
+        self, payload: dict, ws: Path, linked: tuple[Path, ...], *, sandbox: Path | None = None,
+    ) -> dict:
+        """文件和状态已经一致。后续清理故障必须返回原始结果，防止用户重复操作。"""
+        warnings = list(payload.get("cleanup_warnings") or [])
+        if sandbox is not None:
+            try:
+                remove_isolated_sandbox(ws, sandbox)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                warnings.append(f"工单已结单，隔离区未完全清理，请核对：{sandbox}")
+            payload["sandbox_cleaned"] = not sandbox.exists()
+        try:
+            self._run_storage_gc(ws, linked)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            warnings.append("工单已结单，旧数据清理未完成。可稍后调用 peer_apply(action='gc')。")
+        try:
+            self._attach_pulse(payload, ws, linked)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            warnings.append("工单已结单，暂时无法读取收件箱。")
+        if warnings:
+            payload["cleanup_warnings"] = warnings
+        return payload
 
     def _run_storage_gc(self, ws: Path, linked: tuple[Path, ...] = ()) -> dict[str, int]:
         """执行全链路有界环形垃圾回收：清悬空沙箱/截图、淘汰超额(>3)或超期(>24h)备份、裁日志并截断 SQLite WAL。"""
@@ -1806,14 +1838,10 @@ class BridgeService:
             base_sha = str(snap.get("base_sha") or "HEAD")
 
             if norm_action == "discard":
-                remove_isolated_sandbox(repo_root, wt_path)
-                self.ledger.update_exchange_status(ex["id"], "discarded")
-                return {
-                    "action": "discard",
-                    "exchange_id": ex["id"],
-                    "worktree_path": wt_str,
-                    "discarded": True,
-                }
+                self._mark_resolved(ex, "discarded")
+                return self._finish_transition({
+                    "action": "discard", "exchange_id": ex["id"], "worktree_path": wt_str, "discarded": True,
+                }, ws, linked, sandbox=wt_path)
 
             if compute_worktree_changeset(wt_path, base_sha=base_sha)["digest"] != ex.get("worktree_digest"):
                 raise ValueError("隔离试改内容已变化，请重新核对")
@@ -1825,17 +1853,13 @@ class BridgeService:
                 exchange_id=ex["id"],
                 expected_main_dirty_digest=str(snap.get("main_dirty_digest") or ""),
                 force=force,
+                record_apply=lambda: self._mark_resolved(ex, "applied"),
             )
+            result = {"action": "apply", "exchange_id": ex["id"], "worktree_cleaned": False, **apply_res}
             if apply_res.get("applied"):
-                self.ledger.update_exchange_status(ex["id"], "applied")
-                if cleanup:
-                    remove_isolated_sandbox(repo_root, wt_path)
-            return {
-                "action": "apply",
-                "exchange_id": ex["id"],
-                "worktree_cleaned": bool(cleanup and apply_res.get("applied")),
-                **apply_res,
-            }
+                self._finish_transition(result, ws, linked, sandbox=wt_path if cleanup else None)
+                result["worktree_cleaned"] = result.get("sandbox_cleaned", False)
+            return result
 
         # action == "run"
         if not task.strip():
@@ -3043,18 +3067,14 @@ class BridgeService:
             bundle_path = str(head.get("undo_bundle_path") or "")
             if not bundle_path:
                 raise ValueError(f"已合入工单 {slug!r} 缺少逐文件撤回备份包，无法执行自动 undo")
-            undo_res = undo_applied_bundle(ws, bundle_path, force=force, consume_bundle=True)
-            self.ledger.update_exchange_status(
-                head["id"],
-                "undone",
-                task_slug=head.get("task_slug") or "",
-                project_key=head.get("project_key") or "",
+            if Path(bundle_path).parent.resolve() != self.paths.backups_dir.resolve():
+                raise ValueError("撤回备份不属于当前账本")
+            undo_res = undo_applied_bundle(
+                ws, bundle_path, force=force, consume_bundle=True, expected_exchange_id=head["id"],
+                record_undo=lambda: self._mark_resolved(head, "undone"),
             )
-            self._run_storage_gc(ws, linked)
-            return self._attach_pulse(
-                {"action": "undo", "task_slug": slug, "exchange_id": head["id"], **undo_res},
-                ws,
-                linked,
+            return self._finish_transition(
+                {"action": "undo", "task_slug": slug, "exchange_id": head["id"], **undo_res}, ws, linked,
             )
 
         # preview / apply / discard
@@ -3066,25 +3086,11 @@ class BridgeService:
         sb_root = self._lock_sandbox(_resources, head, ws, linked)
 
         if norm_act == "discard":
-            remove_isolated_sandbox(ws, sb_root)
-            self.ledger.update_exchange_status(
-                head["id"],
-                "discarded",
-                task_slug=head.get("task_slug") or "",
-                project_key=head.get("project_key") or "",
-            )
-            self._run_storage_gc(ws, linked)
-            return self._attach_pulse(
-                {
-                    "action": "discard",
-                    "task_slug": slug,
-                    "exchange_id": head["id"],
-                    "sandbox_root": sb_str,
-                    "discarded": True,
-                },
-                ws,
-                linked,
-            )
+            self._mark_resolved(head, "discarded")
+            return self._finish_transition({
+                "action": "discard", "task_slug": slug, "exchange_id": head["id"],
+                "sandbox_root": sb_str, "discarded": True,
+            }, ws, linked, sandbox=sb_root)
 
         preview = norm_act == "preview"
         spec = head.get("spec") or {}
@@ -3116,6 +3122,7 @@ class BridgeService:
                 preview=preview,
                 review_token=review_token,
                 contract=spec,
+                record_apply=lambda bundle: self._mark_resolved(head, "applied", bundle),
             )
             if preview:
                 return self._attach_pulse({
@@ -3123,7 +3130,6 @@ class BridgeService:
                     "round_index": head["round_index"], "status": head["status"],
                     "gate_passed": True, **apply_res,
                 }, ws, linked)
-            undo_bundle = str(apply_res.get("undo_bundle_path") or "")
         else:
             if preview or review_token is not None:
                 raise ValueError("旧版试改单不支持绑定预览，请核对原始差异或使用 peer_delegate 重新派单")
@@ -3144,34 +3150,15 @@ class BridgeService:
                 exchange_id=head["id"],
                 expected_main_dirty_digest=str(snap.get("main_dirty_digest") or ""),
                 force=force,
+                record_apply=lambda: self._mark_resolved(head, "applied"),
             )
-            undo_bundle = ""
-
-        cleaned = False
+        result = {
+            "action": "apply", "task_slug": slug, "exchange_id": head["id"],
+            "sandbox_cleaned": False, **apply_res,
+        }
         if apply_res.get("applied"):
-            self.ledger.update_exchange_status(
-                head["id"],
-                "applied",
-                undo_bundle_path=undo_bundle,
-                task_slug=head.get("task_slug") or "",
-                project_key=head.get("project_key") or "",
-            )
-            if cleanup:
-                remove_isolated_sandbox(ws, sb_root)
-                cleaned = not sb_root.exists()
-            self._run_storage_gc(ws, linked)
-
-        return self._attach_pulse(
-            {
-                "action": "apply",
-                "task_slug": slug,
-                "exchange_id": head["id"],
-                "sandbox_cleaned": cleaned,
-                **apply_res,
-            },
-            ws,
-            linked,
-        )
+            return self._finish_transition(result, ws, linked, sandbox=sb_root if cleanup else None)
+        return self._attach_pulse(result, ws, linked)
 
     # ------------------------------------------------------------------
     # 15. peer_elevate：留在 Codex 窗口原地召唤 Antigravity 视觉实拍 UI/UX 救场 + 前后端双脑同沙箱联调

@@ -9,6 +9,9 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+from typing import Callable
+
+from .file_metadata import check_replaceable
 
 
 def checked_path(root: Path, rel: str) -> Path:
@@ -57,11 +60,18 @@ def storage_lock(directory: Path):
 
 
 def replace_file(dst: Path, src: Path | None, mode: int, expected: str | None,
-                 incoming: str | None) -> None:
+                 incoming: str | None, *, expected_mode: int | None = None) -> None:
     """先写同目录临时文件，最后一次核对目标和来源，再原子替换。"""
-    if src is None:
+    def validate() -> None:
         if file_hash(dst) != expected:
-            raise ValueError(f"删除前文件已变化：{dst}")
+            raise ValueError(f"落盘前文件已变化：{dst}")
+        if expected is not None:
+            check_replaceable(dst)
+            if expected_mode is not None and stat.S_IMODE(dst.stat().st_mode) != expected_mode:
+                raise ValueError(f"落盘前文件权限已变化：{dst}")
+
+    if src is None:
+        validate()
         dst.unlink(missing_ok=True)
         return
     fd, name = tempfile.mkstemp(dir=dst.parent, prefix=".tl-write-")
@@ -69,9 +79,10 @@ def replace_file(dst: Path, src: Path | None, mode: int, expected: str | None,
         with os.fdopen(fd, "wb") as out, src.open("rb") as source:
             shutil.copyfileobj(source, out)
             out.flush()
-            if file_hash(Path(name)) != incoming or file_hash(dst) != expected:
+            if file_hash(Path(name)) != incoming:
                 raise ValueError(f"落盘前文件已变化：{dst}")
             os.fchmod(out.fileno(), mode & 0o777)
+        validate()
         os.replace(name, dst)
     finally:
         Path(name).unlink(missing_ok=True)
@@ -81,7 +92,9 @@ class RecoveryRequired(RuntimeError):
     """补偿失败时保留原始副本，禁止当作成功或自动清空。"""
 
 
-def commit_files(root: Path, files: dict, originals: Path, expected: dict, before_write=None) -> list[str]:
+def commit_files(root: Path, files: dict, originals: Path, expected: dict, before_write=None, *,
+                 expected_modes: dict[str, int] | None = None,
+                 after_write: Callable[[], None] | None = None) -> list[str]:
     """files[相对路径] = (新文件或 None, 权限, 新指纹)。调用方持有存储锁。"""
     saved = {}
     created = []
@@ -93,9 +106,12 @@ def commit_files(root: Path, files: dict, originals: Path, expected: dict, befor
         if expected[rel] is None:
             saved[rel] = (None, 0, None)
             continue
+        check_replaceable(dst)
         copy = checked_path(originals, rel)
         copy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         mode = stat.S_IMODE(dst.stat().st_mode)
+        if expected_modes is not None and expected_modes.get(rel) != mode:
+            raise ValueError(f"备份前文件权限已变化：{rel}")
         with os.fdopen(os.open(copy, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "wb") as stream:
             with dst.open("rb") as source:
                 shutil.copyfileobj(source, stream)
@@ -113,15 +129,19 @@ def commit_files(root: Path, files: dict, originals: Path, expected: dict, befor
                     if root in parent.parents and not parent.exists():
                         parent.mkdir()
                         created.append(str(parent.relative_to(root)))
-            replace_file(dst, src, mode, expected[rel], digest)
+            replace_file(dst, src, mode, expected[rel], digest, expected_mode=saved[rel][1])
             completed.append(rel)
+        # 账本更新也处在可补偿范围内。调用方只在这一回调内提交单一状态变更。
+        if after_write:
+            after_write()
         return created
     except BaseException:
         failures = []
         for rel in reversed(completed):
             try:
                 src, mode, digest = saved[rel]
-                replace_file(checked_path(root, rel), src, mode, files[rel][2], digest)
+                replace_file(checked_path(root, rel), src, mode, files[rel][2], digest,
+                             expected_mode=files[rel][1] & 0o777)
             except Exception:
                 failures.append(rel)
         remove_empty_dirs(root, created)

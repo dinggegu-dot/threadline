@@ -74,8 +74,10 @@ class StorageBounds(unittest.TestCase):
         self.assertFalse((self.root / "new").exists())
         (self.ws / "sub").unlink()
         os.link(self.ws / "a", self.root / "alias")
-        self.apply()
+        with self.assertRaisesRegex(ValueError, "硬链接"):
+            self.apply()
         self.assertEqual((self.root / "alias").read_bytes(), b"before")
+        self.assertTrue((self.ws / "a").samefile(self.root / "alias"))
 
     def test_mid_apply_and_undo_failure_restore_files_and_clean_temps(self):
         self.prepare()

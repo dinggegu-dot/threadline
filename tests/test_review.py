@@ -1,5 +1,8 @@
 """实际文件、SQLite 与替身对端。预览不执行命令、不更改两个工作目录。"""
 from pathlib import Path
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -301,3 +304,95 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         self.path.chmod(0o644)
         self.assertTrue(self.act("undo")["undone"])
+
+    def test_write_failure_in_ledger_rolls_back_apply_and_undo_then_allows_retry(self):
+        def change(box, kwargs):
+            self.change(box, kwargs)
+            (box / "new").write_text("new")
+            (box / "old").unlink()
+            return {}
+        self.driver.step_handlers = [change]
+        (self.ws / "old").write_text("removed")
+        self.delegate()
+        token = self.preview()["review_token"]
+        ledger = self.svc.ledger
+        with patch.object(ledger, "update_exchange_status", side_effect=sqlite3.OperationalError("busy")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.act("apply", review_token=token)
+        self.assertEqual(self.path.read_text(), self.original)
+        self.assertFalse((self.ws / "new").exists())
+        self.assertEqual((self.ws / "old").read_text(), "removed")
+        self.assertTrue(self.sb.exists())
+        self.assertFalse(list(self.paths.backups_dir.iterdir()))
+        self.assertEqual(self.act("list")["tasks"][0]["status"], "ready")
+        applied = self.act("apply", review_token=token)
+        self.assertTrue(applied["applied"])
+        bundle = Path(applied["undo_bundle_path"])
+        with patch.object(ledger, "update_exchange_status", return_value=False):
+            with self.assertRaisesRegex(ValueError, "工单状态"):
+                self.act("undo")
+        self.assertEqual(self.path.read_text(), self.original.replace("one", "ONE"))
+        self.assertTrue((self.ws / "new").exists())
+        self.assertFalse((self.ws / "old").exists())
+        self.assertTrue(bundle.exists())
+        self.assertTrue(self.act("list")["tasks"][0]["can_undo"])
+        self.assertTrue(self.act("undo")["undone"])
+        self.assertEqual(self.path.read_text(), self.original)
+        self.assertFalse((self.ws / "new").exists())
+        self.assertEqual((self.ws / "old").read_text(), "removed")
+
+    def test_discard_keeps_isolated_work_until_ledger_accepts_it(self):
+        self.delegate()
+        with patch.object(self.svc.ledger, "update_exchange_status", return_value=False):
+            with self.assertRaisesRegex(ValueError, "工单状态"):
+                self.act("discard")
+        self.assertTrue(self.sb.exists())
+        self.assertTrue(self.preview()["can_apply"])
+        self.assertTrue(self.act("discard")["discarded"])
+        self.assertFalse(self.sb.exists())
+
+    def test_noncritical_cleanup_failure_does_not_ask_user_to_apply_again(self):
+        self.delegate()
+        with patch("threadline.service.remove_isolated_sandbox", side_effect=OSError("busy")), \
+                patch.object(self.svc, "_run_storage_gc", side_effect=sqlite3.OperationalError("busy")), \
+                patch.object(self.svc.ledger, "unread_inbox_pulse", side_effect=sqlite3.OperationalError("busy")):
+            result = self.act("apply")
+        self.assertTrue(result["applied"])
+        self.assertFalse(result["sandbox_cleaned"])
+        self.assertEqual(len(result["cleanup_warnings"]), 3)
+        self.assertTrue(self.act("list")["tasks"][0]["can_undo"])
+        self.assertTrue(self.act("undo")["undone"])
+        self.assertEqual(self.path.read_text(), self.original)
+
+    def test_undo_rejects_bundle_from_another_ticket_in_same_project(self):
+        self.delegate()
+        first = self.act("apply")
+        (self.ws / "note").write_text(self.original)
+        self.driver.step_handlers = [self.change]
+        self.delegate()
+        second = self.act("apply")
+        self.svc.ledger.update_exchange_status(first["exchange_id"], "applied",
+                                               undo_bundle_path=second["undo_bundle_path"])
+        with self.assertRaisesRegex(ValueError, "工单 ID"):
+            self.act("undo", task_slug=first["exchange_id"])
+        self.assertTrue(self.act("undo", task_slug=second["exchange_id"])["undone"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "需要 macOS xattr")
+    def test_preview_apply_and_undo_preserve_unrepresentable_extended_attributes(self):
+        self.delegate()
+        key = "user.threadline-fixture"
+        def attr(*args):
+            return subprocess.check_output(["/usr/bin/xattr", *args, self.path], text=True).strip()
+        attr("-w", key, "keep")
+        for action in ("preview", "apply"):
+            with self.assertRaisesRegex(ValueError, "xattr"):
+                self.act(action)
+            self.assertEqual(attr("-p", key), "keep")
+        self.assertEqual(self.path.read_text(), self.original)
+        attr("-d", key)
+        self.assertTrue(self.act("apply")["applied"])
+        attr("-w", key, "keep")
+        with self.assertRaisesRegex(ValueError, "xattr"):
+            self.act("undo")
+        self.assertEqual(attr("-p", key), "keep")
+        self.assertEqual(self.path.read_text(), self.original.replace("one", "ONE"))

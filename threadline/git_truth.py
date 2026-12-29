@@ -22,7 +22,7 @@ import stat
 import subprocess
 import time
 import tempfile
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .file_transaction import RecoveryRequired, checked_path, commit_files, file_hash, storage_lock
 from .config import fast_git_root, is_forbidden_path, redact_secrets
@@ -758,6 +758,7 @@ def apply_worktree_changeset(
     exchange_id: str,
     expected_main_dirty_digest: str = "",
     force: bool = False,
+    record_apply: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """安全地将隔离 worktree 中经 SHA-256 校验的变更合入主工作区（自动在仓外生成 0600 回退补丁备份）。"""
     repo_root = find_git_root(repo)
@@ -808,15 +809,20 @@ def apply_worktree_changeset(
                                              dir=backups_dir, delete=False) as stream:
                 backup_file = Path(stream.name)
                 stream.write(main_diff)
-            commit_files(repo_root, files, scratch, expected)
+            commit_files(repo_root, files, scratch, expected, after_write=record_apply)
         except RecoveryRequired:
             raise
         except BaseException:
             shutil.rmtree(scratch)
             raise
-        shutil.rmtree(scratch)
+        warnings = []
+        try:
+            shutil.rmtree(scratch)
+        except OSError:
+            warnings.append(f"合入已完成，临时回退目录未能删除：{scratch}")
 
     return {
+        **({"cleanup_warnings": warnings} if warnings else {}),
         "applied": True,
         "applied_files": applied_files,
         "deleted_files": deleted_files,

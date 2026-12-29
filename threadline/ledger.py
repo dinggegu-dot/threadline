@@ -513,16 +513,19 @@ class BridgeLedger:
         finally:
             conn.close()
 
-    def update_exchange_status(self, exchange_id: str, status: str, *, undo_bundle_path: str = "", task_slug: str = "", project_key: str = "") -> bool:
+    def update_exchange_status(
+        self, exchange_id: str, status: str, *, undo_bundle_path: str = "",
+        task_slug: str = "", project_key: str = "", expected_status: str | None = None,
+    ) -> bool:
         conn = self._connect()
         try:
-            if undo_bundle_path:
-                cur = conn.execute(
-                    "UPDATE exchanges SET status = ?, undo_bundle_path = ? WHERE id = ?",
-                    (status, undo_bundle_path, exchange_id),
-                )
-            else:
-                cur = conn.execute("UPDATE exchanges SET status = ? WHERE id = ?", (status, exchange_id))
+            cur = conn.execute(
+                "UPDATE exchanges SET status = ?, undo_bundle_path = COALESCE(NULLIF(?, ''), undo_bundle_path) "
+                "WHERE id = ? AND (? IS NULL OR status = ?)",
+                (status, undo_bundle_path, exchange_id, expected_status, expected_status),
+            )
+            if not cur.rowcount:
+                return False
             # 同步更新同一 task_slug 链路上的前序轮次状态，防止多轮迭代后前序节点残留在活跃列表
             if task_slug and project_key:
                 conn.execute(

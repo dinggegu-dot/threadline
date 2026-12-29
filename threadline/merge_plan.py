@@ -14,6 +14,7 @@ import tempfile
 from typing import Any, Iterator
 
 from .config import fence_untrusted_history, is_forbidden_path, redact_secrets
+from .file_metadata import check_replaceable
 from .file_transaction import (
     RecoveryRequired, checked_path, commit_files, file_hash, remove_empty_dirs, replace_file,
 )
@@ -186,6 +187,8 @@ def build_plan(root: Path, meta: dict, cs: dict, current: dict[str, str],
                 continue
             if main_bytes != base:
                 auto_merged.append(rel)
+        if now is not None:
+            check_replaceable(dst)
         targets.append(rel)
         modes[rel] = ((dst if now else src).stat().st_mode & 0o777) if incoming else 0
 
@@ -280,7 +283,8 @@ def verification_overlay(plan: MergePlan, sources: dict[str, Path | None]) -> It
             failed = []
             for rel, (src, mode, digest) in reversed(list(saved.items())):
                 try:
-                    replace_file(checked_path(plan.sandbox, rel), src, mode, files[rel][2], digest)
+                    replace_file(checked_path(plan.sandbox, rel), src, mode, files[rel][2], digest,
+                                 expected_mode=files[rel][1])
                 except (OSError, ValueError):
                     failed.append(rel)
             remove_empty_dirs(plan.sandbox, created)
