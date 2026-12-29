@@ -200,6 +200,19 @@ def finish_job(ledger: BridgeLedger, job: dict, result: dict, duration_ms: int, 
     return int(failed)
 
 
+def fail_job(ledger: BridgeLedger, job_id: str, error: dict, duration_ms: int, *,
+             log_path: Path | None = None) -> int:
+    if ledger.defer_job_result_if_recorded(job_id):
+        if log_path:
+            append_run_event(log_path, "result_recovery_pending", "主交流已保存，可按工单 ID 恢复回执。")
+    elif ledger.update_job(job_id, status="failed", error=error, duration_ms=duration_ms, stage="failed"):
+        if log_path:
+            append_run_event(log_path, "failed", f"{error['code']}: {error['message']}")
+        return 1
+    stored = ledger.get_job(job_id)
+    return int(stored is None or stored["status"] != "completed")
+
+
 def run_worker_from_spec(spec_path: Path) -> int:
     """独立后台 Worker 主入口：读取 spec -> 领并发槽位 -> 调 BridgeService -> 落账与投递脉冲。"""
     from .service import BridgeService
@@ -251,26 +264,15 @@ def run_worker_from_spec(spec_path: Path) -> int:
         return finish_job(svc.ledger, job, res, dur, log_path=log_path)
     except DriverInvocationError as exc:
         dur = int((time.monotonic() - started) * 1000)
-        _progress("failed", f"{exc.code}: {exc}")
-        svc.ledger.update_job(
-            job_id,
-            status="failed",
-            error={"code": exc.code, "message": redact_secrets(str(exc))[0][:1600], "detail": redact_secrets(str(exc.detail))[0][:1600]},
-            duration_ms=dur,
-            stage="failed",
-        )
-        return 1
+        return fail_job(svc.ledger, job_id, {
+            "code": exc.code, "message": redact_secrets(str(exc))[0][:1600],
+            "detail": redact_secrets(str(exc.detail))[0][:1600],
+        }, dur, log_path=log_path)
     except Exception as exc:
         dur = int((time.monotonic() - started) * 1000)
-        _progress("failed", f"{type(exc).__name__}: {exc}")
-        svc.ledger.update_job(
-            job_id,
-            status="failed",
-            error={"code": type(exc).__name__, "message": redact_secrets(str(exc))[0][:1600]},
-            duration_ms=dur,
-            stage="failed",
-        )
-        return 1
+        return fail_job(svc.ledger, job_id, {
+            "code": type(exc).__name__, "message": redact_secrets(str(exc))[0][:1600],
+        }, dur, log_path=log_path)
 
 
 def main(argv: list[str] | None = None) -> int:

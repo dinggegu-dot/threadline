@@ -67,7 +67,7 @@ from .sandbox import (
 from .scope import normalize_scope_pattern, patterns_overlap, scope_entries, task_contract
 from .supervision import run_supervised_rounds
 from .visual_probe import NoPreviewEntry, capture_visual_reality
-from .worker import finish_job, read_recent_run_events, spawn_detached_job
+from .worker import fail_job, finish_job, read_recent_run_events, spawn_detached_job
 
 
 _UI_ELEVATE_RUBRIC = (
@@ -457,28 +457,37 @@ class BridgeService:
             except Exception:
                 self.ledger.update_job(job_id, status="failed", stage="spawn_failed", error={"code": "spawn_failed"})
                 raise
-            self.ledger.update_job(
-                job_id,
-                status="running",
-                worker_pid=worker_pid,
-                stage="spawned",
-                run_log_path=str(log_path),
-            )
+            try:
+                confirmed = self.ledger.update_job(
+                    job_id,
+                    status="running",
+                    worker_pid=worker_pid,
+                    stage="spawned",
+                    run_log_path=str(log_path),
+                )
+            except sqlite3.Error:
+                confirmed = False
+            current = {"status": "running", "stage": "spawned"} if confirmed else job
+            if not confirmed:
+                try:
+                    current = self.ledger.get_job(job_id, workspace=ws) or current
+                except sqlite3.Error:
+                    pass
             return {
                 "async": True,
                 "detached": True,
                 "job_id": job_id,
-                "worker_pid": worker_pid,
+                "worker_pid": current.get("worker_pid", worker_pid),
                 "task_slug": task_slug,
-                "status": "running",
+                "status": current["status"],
+                "stage": current["stage"],
+                "error": current.get("error") or None,
+                "result_exchange_id": current.get("result_exchange_id") or "",
                 "kind": kind,
                 "target_runtime": target_runtime,
                 "workspace": str(ws),
                 "run_log_path": str(log_path),
-                "poll_hint": (
-                    f"独立后台进程（pid={worker_pid}）已启动，关掉当前窗口也不会中断。"
-                    f"稍后调用 peer_jobs(action='get', job_id='{job_id}') 查看进度与结果。"
-                ),
+                "poll_hint": f"用 peer_jobs(action='get', job_id='{job_id}') 查看进度与结果。",
             }
 
         job = self.ledger.create_job(
@@ -503,23 +512,15 @@ class BridgeService:
                 finish_job(self.ledger, job, res, dur)
             except DriverInvocationError as exc:
                 dur = int((time.monotonic() - started) * 1000)
-                self.ledger.update_job(
-                    job_id,
-                    status="failed",
-                    error={"code": exc.code, "message": redact_secrets(str(exc))[0][:1600],
-                           "detail": redact_secrets(str(exc.detail))[0][:1600]},
-                    duration_ms=dur,
-                    stage="failed",
-                )
+                fail_job(self.ledger, job_id, {
+                    "code": exc.code, "message": redact_secrets(str(exc))[0][:1600],
+                    "detail": redact_secrets(str(exc.detail))[0][:1600],
+                }, dur)
             except Exception as exc:
                 dur = int((time.monotonic() - started) * 1000)
-                self.ledger.update_job(
-                    job_id,
-                    status="failed",
-                    error={"code": type(exc).__name__, "message": redact_secrets(str(exc))[0][:1600]},
-                    duration_ms=dur,
-                    stage="failed",
-                )
+                fail_job(self.ledger, job_id, {
+                    "code": type(exc).__name__, "message": redact_secrets(str(exc))[0][:1600],
+                }, dur)
 
         self._job_pool.submit(_worker)
         return {

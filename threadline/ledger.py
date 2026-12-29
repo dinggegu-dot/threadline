@@ -1427,7 +1427,25 @@ class BridgeLedger:
         except (OSError, subprocess.SubprocessError):
             return True
 
+    def defer_job_result_if_recorded(self, job_id: str) -> bool:
+        """任务回执失败时，保留已提交的主交流并允许查询恢复终态。"""
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "UPDATE async_jobs SET stage='result_recovery_pending', updated_at=? "
+                "WHERE id=? AND status IN ('queued','running') AND EXISTS ("
+                "SELECT 1 FROM exchanges WHERE exchanges.id=async_jobs.result_exchange_id "
+                "AND exchanges.kind=async_jobs.kind AND exchanges.project_key=async_jobs.project_key)",
+                (time.time(), job_id),
+            )
+            conn.commit()
+            return bool(cur.rowcount)
+        finally:
+            conn.close()
+
     def _job_alive(self, job: dict[str, Any] | sqlite3.Row) -> bool:
+        if job["stage"] == "result_recovery_pending":
+            return False
         pid = int(job["worker_pid"] or 0)
         if pid <= 0:
             return time.time() - job["updated_at"] < _JOB_START_GRACE_SECONDS
