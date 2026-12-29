@@ -2094,8 +2094,10 @@ class BridgeService:
         if action == "batch_upsert":
             if not items:
                 raise ValueError("action='batch_upsert' 时必须提供非空 items 列表")
-            results: list[dict[str, Any]] = []
-            for raw_item in items[:30]:
+            if len(items) > 30:
+                raise ValueError("批量置顶每次最多 30 项")
+            pending = []
+            for raw_item in items:
                 if not isinstance(raw_item, dict):
                     raise ValueError("items 的每一项必须为对象")
                 it_ws = self._resolve_workspace(raw_item.get("workspace") or ws)
@@ -2112,8 +2114,8 @@ class BridgeService:
                     raise ValueError(f"scope 必须为 {VALID_SCOPES} 之一")
                 safe_t, _ = redact_secrets(it_title)
                 safe_c, _ = redact_secrets(it_content)
-                created, rep = self.ledger.upsert_pin(
-                    it_ws,
+                pending.append(dict(
+                    workspace=it_ws,
                     title=safe_t,
                     content=safe_c,
                     category=it_cat,
@@ -2122,8 +2124,11 @@ class BridgeService:
                     key=str(raw_item.get("key") or ""),
                     ttl_hours=float(raw_item.get("ttl_hours") or 0.0),
                     linked_workspaces=it_linked,
-                )
-                results.append({"pin": self._fence_pin_record(created), "replaced_pin_ids": rep})
+                ))
+            results = [
+                {"pin": self._fence_pin_record(created), "replaced_pin_ids": rep}
+                for created, rep in self.ledger.upsert_pins(pending)
+            ]
             return {
                 "action": "batch_upsert",
                 "upserted_count": len(results),

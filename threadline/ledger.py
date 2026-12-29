@@ -971,6 +971,35 @@ class BridgeLedger:
         ttl_hours: float = 0.0,
         linked_workspaces: Iterable[Path] = (),
     ) -> tuple[dict[str, Any], list[str]]:
+        return self.upsert_pins([dict(
+            workspace=workspace, title=title, content=content, author_runtime=author_runtime,
+            category=category, scope=scope, key=key, ttl_hours=ttl_hours, linked_workspaces=linked_workspaces,
+        )])[0]
+
+    def upsert_pins(self, items: list[dict[str, Any]]) -> list[tuple[dict[str, Any], list[str]]]:
+        """同一批次共享写事务，任意一项失败时恢复所有旧置顶和替代链。"""
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return [self._upsert_pin(conn, **item) for item in items]
+        finally:
+            conn.close()
+
+    def _upsert_pin(
+        self,
+        conn: sqlite3.Connection,
+        workspace: Path,
+        *,
+        title: str,
+        content: str,
+        author_runtime: str,
+        category: str = "decision",
+        scope: str = "project",
+        key: str = "",
+        ttl_hours: float = 0.0,
+        linked_workspaces: Iterable[Path] = (),
+    ) -> tuple[dict[str, Any], list[str]]:
         """按 (project_key/scope, slug) 幂等覆盖更新置顶记忆，自动归档同键旧记录并留存 supersedes_id 审计链。"""
         cat = category if category in VALID_PIN_CATEGORIES else "decision"
         norm_scope = scope if scope in VALID_SCOPES else "project"
@@ -988,37 +1017,31 @@ class BridgeLedger:
         expires_at = (ts + float(ttl_hours) * 3600.0) if ttl_hours and ttl_hours > 0 else 0.0
         replaced_ids: list[str] = []
 
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            ph = ",".join("?" for _ in pkeys)
-            existing = conn.execute(
-                f"SELECT id, workspace, scope FROM project_pins WHERE active = 1 AND slug = ? AND project_key IN ({ph}) ORDER BY created_at DESC",
-                (slug, *pkeys),
-            ).fetchall()
-            for r in existing:
-                if norm_scope == "global" or is_auth(str(r["workspace"])):
-                    replaced_ids.append(str(r["id"]))
-            if replaced_ids:
-                rph = ",".join("?" for _ in replaced_ids)
-                conn.execute(f"UPDATE project_pins SET active = 0, updated_at = ? WHERE id IN ({rph})", (ts, *replaced_ids))
-            supersedes = replaced_ids[0] if replaced_ids else ""
-            conn.execute(
-                """
-                INSERT INTO project_pins (
-                    id, created_at, created_iso, workspace, project_key, scope, slug,
-                    category, title, content, author_runtime, active, updated_at, expires_at, supersedes_id
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-                """,
-                (
-                    pin_id, ts, iso, ws_str, proj_key, norm_scope, slug,
-                    cat, title.strip(), content.strip(), author_runtime, ts, expires_at, supersedes,
-                ),
+        ph = ",".join("?" for _ in pkeys)
+        existing = conn.execute(
+            f"SELECT id, workspace, scope FROM project_pins WHERE active = 1 AND slug = ? AND project_key IN ({ph}) ORDER BY created_at DESC",
+            (slug, *pkeys),
+        ).fetchall()
+        for r in existing:
+            if norm_scope == "global" or is_auth(str(r["workspace"])):
+                replaced_ids.append(str(r["id"]))
+        if replaced_ids:
+            rph = ",".join("?" for _ in replaced_ids)
+            conn.execute(f"UPDATE project_pins SET active = 0, updated_at = ? WHERE id IN ({rph})", (ts, *replaced_ids))
+        supersedes = replaced_ids[0] if replaced_ids else ""
+        conn.execute(
+            """
+            INSERT INTO project_pins (
+                id, created_at, created_iso, workspace, project_key, scope, slug,
+                category, title, content, author_runtime, active, updated_at, expires_at, supersedes_id
             )
-            conn.commit()
-        finally:
-            conn.close()
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            """,
+            (
+                pin_id, ts, iso, ws_str, proj_key, norm_scope, slug,
+                cat, title.strip(), content.strip(), author_runtime, ts, expires_at, supersedes,
+            ),
+        )
         created = {
             "id": pin_id,
             "created_at": ts,
