@@ -69,14 +69,14 @@ class PublishTests(unittest.TestCase):
         nested.mkdir()
         original = nested / "note"
         original.write_text("owner original")
-        subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit", nested],
-                       check=True, capture_output=True)
 
         def edit(workspace, _options):
             (workspace / "nested/note").write_text("assistant update")
             return {}
 
         service, ident, token = self.delegate(edit)
+        subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit", nested],
+                       check=True, capture_output=True)
         with self.assertRaisesRegex(ValueError, "ACL"):
             service.peer_apply(self.project, action="apply", task_slug=ident, review_token=token)
         self.assertEqual(original.read_text(), "owner original")

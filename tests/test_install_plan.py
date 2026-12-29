@@ -324,6 +324,95 @@ class InstallPlanTest(unittest.TestCase):
         self.assertEqual(list(gemini.iterdir()), [])
         self.assertEqual(list((self.home / ".gemini-old").iterdir()), [])
 
+    def test_replaced_home_is_never_reported_as_success(self):
+        settings = self.write("selected/.codex/config.toml", "original = true\n")
+        home = self.home / "selected"
+        moved = self.home / "moved"
+        original_commit = install_local_mcp.commit
+
+        def swap_home(root, target, edits):
+            home.rename(moved)
+            self.write("selected/.codex/config.toml", "replacement = true\n")
+            return original_commit(root, target, edits)
+
+        with patch.object(install_local_mcp, "commit", side_effect=swap_home):
+            with self.assertRaisesRegex(ValueError, "HOME 路径已变化"):
+                install_local_mcp.install_all(home=home, hosts=["codex"])
+        self.assertEqual(settings.read_text(), "replacement = true\n")
+        self.assertEqual((moved / ".codex/config.toml").read_text(), "original = true\n")
+        self.assertFalse((moved / ".codex/AGENTS.md").exists())
+        self.assertFalse(list(self.home.rglob("*.recovery")))
+
+    def test_home_moved_mid_install_rolls_back_the_original_inode(self):
+        settings = self.write("selected/.codex/config.toml", "original = true\n")
+        self.write("selected/.codex/AGENTS.md", "# Keep my original notes\n")
+        home = self.home / "selected"
+        moved = self.home / "moved"
+        real_replace = os.replace
+        switched = False
+
+        def move_after_first_publish(src, dst, **kwargs):
+            nonlocal switched
+            real_replace(src, dst, **kwargs)
+            if dst == "config.toml" and not switched:
+                switched = True
+                home.rename(moved)
+                self.write("selected/.codex/config.toml", "replacement = true\n")
+
+        with patch.object(install_files.os, "replace", side_effect=move_after_first_publish):
+            with self.assertRaisesRegex(RuntimeError, "已恢复.*HOME 路径已变化"):
+                install_local_mcp.install_all(home=home, hosts=["codex"])
+        self.assertTrue(switched)
+        self.assertEqual(settings.read_text(), "replacement = true\n")
+        self.assertEqual((moved / ".codex/config.toml").read_text(), "original = true\n")
+        self.assertEqual((moved / ".codex/AGENTS.md").read_text(), "# Keep my original notes\n")
+        self.assertFalse(list(self.home.rglob("*.recovery")))
+
+    @unittest.skipUnless(sys.platform == "darwin", "需要 Darwin ACL")
+    def test_preview_rejects_only_file_inheritance_and_stays_read_only(self):
+        cfg = self.write(".codex/config.toml", "local = true\n")
+        original = self.tree()
+        for acl in ("everyone allow read", "everyone allow read,directory_inherit"):
+            subprocess.run(["/bin/chmod", "+a", acl, cfg.parent], check=True, capture_output=True)
+            self.addCleanup(subprocess.run, ["/bin/chmod", "-N", cfg.parent], capture_output=True)
+            plan = install_local_mcp.install_all(home=self.home, hosts=["codex"], dry_run=True)
+            self.assertEqual(plan["plan"][0]["action"], "update")
+            self.assertEqual(self.tree(), original)
+            subprocess.run(["/bin/chmod", "-N", cfg.parent], check=True, capture_output=True)
+        subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit", cfg.parent],
+                       check=True, capture_output=True)
+        for dry_run in (True, False):
+            with self.assertRaisesRegex(ValueError, "继承 ACL"):
+                install_local_mcp.install_all(home=self.home, hosts=["codex"], dry_run=dry_run)
+            self.assertEqual(self.tree(), original)
+
+    @unittest.skipUnless(sys.platform == "darwin", "需要 Darwin ACL")
+    def test_late_inheritance_never_receives_original_config_bytes(self):
+        cfg = self.write(".codex/config.toml", "local = true\n")
+        original = self.tree()
+        real_commit = install_local_mcp.commit
+        real_metadata = install_files.metadata_restrictions
+        sizes = []
+
+        def acquire_acl_after_plan(root, home, edits):
+            subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit", cfg.parent],
+                           check=True, capture_output=True)
+            self.addCleanup(subprocess.run, ["/bin/chmod", "-N", cfg.parent], capture_output=True)
+            return real_commit(root, home, edits)
+
+        def inspect_staging(fd, parent, info):
+            details = real_metadata(fd, parent, info)
+            if details:
+                sizes.append(info.st_size)
+            return details
+
+        with patch.object(install_local_mcp, "commit", side_effect=acquire_acl_after_plan), \
+                patch.object(install_files, "metadata_restrictions", side_effect=inspect_staging):
+            with self.assertRaisesRegex(RuntimeError, "ACL"):
+                install_local_mcp.install_all(home=self.home, hosts=["codex"])
+        self.assertEqual(sizes, [0])
+        self.assertEqual(self.tree(), original)
+
     def test_installation_lock_does_not_create_lockfile(self):
         (self.home / ".codex").mkdir()
         with install_files.open_home(self.home, write=True):

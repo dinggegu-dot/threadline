@@ -15,8 +15,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.install_files import Edit, commit, directory_layout, is_directory, open_home, snapshot
+from scripts.install_files import Edit, check_home, commit, directory_layout, is_directory, open_home, snapshot
 from scripts.install_toml import update_codex_toml
+from threadline.file_metadata import check_creation_metadata
 
 
 HOSTS = ("antigravity", "codex", "claude_code", "deepseek")
@@ -305,6 +306,8 @@ def _plan(root: int, home: Path, selected: set[str], python: str) -> tuple[list[
             if original and original.data != data and original.restrictions:
                 details = "、".join(original.restrictions)
                 raise ValueError(f"无法安全保留文件元数据（{details}），已停止安装")
+            if original is None or original.data != data:
+                check_creation_metadata(home.joinpath(*parts))
         except (OSError, ValueError, OverflowError, RecursionError) as exc:
             raise ValueError(f"{home / location}：{exc}") from exc
         edits.append(Edit(label, parts, original, data, parents))
@@ -354,6 +357,7 @@ def install_all(*, home: Path | None = None, dry_run: bool = False,
         edits, registered = _plan(root, home, selected, python)
         if registered:
             _check_python(python, home)
+        check_home(root, home)
         plan = [{"target": edit.label, "path": str(home.joinpath(*edit.parts)), "action": edit.action,
                  "backup": edit.action == "update"} for edit in edits]
         result = {"dry_run": dry_run, "repo": str(REPO_ROOT), "python": python, "registered": registered,

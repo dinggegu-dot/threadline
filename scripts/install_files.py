@@ -96,6 +96,16 @@ def open_home(home: Path, *, write: bool):
         os.close(root)
 
 
+def check_home(root: int, home: Path) -> None:
+    try:
+        with open_home(home, write=False) as current:
+            same_home = _directory_identity(current) == _directory_identity(root)
+    except OSError as exc:
+        raise ValueError(f"安装期间 HOME 路径已变化：{home}") from exc
+    if not same_home:
+        raise ValueError(f"安装期间 HOME 路径已变化：{home}")
+
+
 def directory_layout(root: int, parts: tuple[str, ...]) -> dict:
     parents = {}
     for depth in range(1, len(parts) + 1):
@@ -150,7 +160,10 @@ def _match(parent: int, name: str, expected: Snapshot | None) -> None:
 
 
 def _write(root: int, parts: tuple[str, ...], data: bytes | None,
-           expected: Snapshot | None, mode: int, created: dict, parents: dict) -> Snapshot | None:
+           expected: Snapshot | None, mode: int, created: dict, parents: dict, *,
+           home: Path | None = None) -> Snapshot | None:
+    if home is not None:
+        check_home(root, home)
     name = parts[-1]
     with _directory(root, parts[:-1], created, parents) as parent:
         _match(parent, name, expected)
@@ -162,18 +175,27 @@ def _write(root: int, parts: tuple[str, ...], data: bytes | None,
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
         temp_exists = True
         try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fchmod(stream.fileno(), mode)
-                staged = os.fstat(stream.fileno())
-                inherited = metadata_restrictions(stream.fileno(), parent, staged)
+            def checked_staging(fd: int) -> os.stat_result:
+                info = os.fstat(fd)
+                inherited = metadata_restrictions(fd, parent, info)
                 if inherited:
                     details = "、".join(inherited)
                     raise ValueError(f"目标目录的新文件带有无法安全处理的元数据（{details}）：{'/'.join(parts)}")
+                return info
+
+            with os.fdopen(fd, "wb") as stream:
+                checked_staging(stream.fileno())  # 在任何原件字节写入前拦截继承元数据。
+                stream.write(data)
+                stream.flush()
+                os.fchmod(stream.fileno(), mode)
+                staged = checked_staging(stream.fileno())
                 os.fsync(stream.fileno())
+                if home is not None:
+                    check_home(root, home)
                 _recheck_parent(root, parts, parent)
                 _match(parent, name, expected)
+                if _identity(os.stat(tmp, dir_fd=parent, follow_symlinks=False)) != _identity(staged):
+                    raise ValueError(f"安装暂存文件在发布前已变化：{'/'.join(parts)}")
                 if expected is None:
                     # link 原子发布新文件，并在并发创建同名文件时失败。
                     os.link(tmp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
@@ -218,6 +240,7 @@ def _prune_backups(parent: int, name: str, keep: str | None) -> None:
 
 
 def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
+    check_home(root, home)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     for edit in edits:
         if (directory_layout(root, edit.parts[:-1]) != edit.parents
@@ -232,11 +255,11 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
             if edit.original is not None:
                 # 安装全部完成前，这份原件属于恢复点，不能被后续安装滚动清理。
                 parts = edit.parts[:-1] + (f"{edit.parts[-1]}.backup-threadline-{stamp}.recovery",)
-                saved = _write(root, parts, edit.original.data, None, 0o600, created, edit.parents)
+                saved = _write(root, parts, edit.original.data, None, 0o600, created, edit.parents, home=home)
                 backups[edit.parts] = (parts, saved, edit.parents)
         for edit in changes:
             mode = edit.original.mode if edit.original is not None else 0o600
-            installed = _write(root, edit.parts, edit.data, edit.original, mode, created, edit.parents)
+            installed = _write(root, edit.parts, edit.data, edit.original, mode, created, edit.parents, home=home)
             applied.append((edit, installed))
         for edit, installed in applied:
             with _directory(root, edit.parts[:-1], expected={
@@ -245,6 +268,7 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
                 current = _snapshot(parent, edit.parts[-1])
             if current != installed:
                 raise ValueError(f"写入后发现并发改动：{home.joinpath(*edit.parts)}")
+        check_home(root, home)
     except BaseException as exc:
         failures = []
         retained = set()
@@ -280,6 +304,7 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
 
     warnings = []
     for edit in changes:
+        check_home(root, home)
         try:
             parents = {part: created.get(part, identity) for part, identity in edit.parents.items()}
             with _directory(root, edit.parts[:-1], expected=parents) as parent:
@@ -299,4 +324,5 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
                 _prune_backups(parent, edit.parts[-1], keep)
         except (OSError, ValueError) as exc:
             warnings.append(f"备份清理失败：{home.joinpath(*edit.parts)}（{exc}）")
+    check_home(root, home)
     return stamp, warnings

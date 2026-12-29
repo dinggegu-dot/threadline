@@ -12,11 +12,18 @@ import sys
 
 # Darwin SDK 的 acl.h / xattr.h。Python 3.9 在 macOS 上没有 os.listxattr。
 _MAC_ACL_TYPE_EXTENDED = 0x100
+_MAC_ACL_ENTRY_FILE_INHERIT = 1 << 5
 _MAC_XATTR_SHOWCOMPRESSION = 0x20
 if sys.platform == "darwin":
     _libc = ctypes.CDLL(None, use_errno=True)
     _libc.acl_get_fd_np.argtypes = (ctypes.c_int, ctypes.c_int)
     _libc.acl_get_fd_np.restype = ctypes.c_void_p
+    _libc.acl_get_entry.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+    _libc.acl_get_entry.restype = ctypes.c_int
+    _libc.acl_get_flagset_np.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+    _libc.acl_get_flagset_np.restype = ctypes.c_int
+    _libc.acl_get_flag_np.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    _libc.acl_get_flag_np.restype = ctypes.c_int
     _libc.acl_free.argtypes = (ctypes.c_void_p,)
     _libc.acl_free.restype = ctypes.c_int
     _libc.flistxattr.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
@@ -113,6 +120,46 @@ def open_directory(path: Path):
         yield fd
     finally:
         os.close(fd)
+
+
+def _inherits_file_acl(parent: int) -> bool:
+    acl = _libc.acl_get_fd_np(parent, _MAC_ACL_TYPE_EXTENDED)
+    if not acl:
+        reason = ctypes.get_errno()
+        if reason in (errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP):
+            return False
+        raise OSError(reason, "无法检查目录 ACL")
+    try:
+        entry, flags = ctypes.c_void_p(), ctypes.c_void_p()
+        selector = 0  # ACL_FIRST_ENTRY
+        while _libc.acl_get_entry(acl, selector, ctypes.byref(entry)) == 0:
+            if _libc.acl_get_flagset_np(entry, ctypes.byref(flags)) != 0:
+                raise OSError(ctypes.get_errno(), "无法检查目录 ACL 条目的继承标志")
+            inherited = _libc.acl_get_flag_np(flags, _MAC_ACL_ENTRY_FILE_INHERIT)
+            if inherited < 0:
+                raise OSError(ctypes.get_errno(), "无法检查目录 ACL 条目的继承标志")
+            if inherited:
+                return True
+            selector = -1  # ACL_NEXT_ENTRY
+        reason = ctypes.get_errno()
+        if reason != errno.EINVAL:  # Darwin 遍历到最后一个条目后返回 EINVAL。
+            raise OSError(reason, "无法读取目录 ACL 条目")
+        return False
+    finally:
+        _libc.acl_free(acl)
+
+
+def check_creation_metadata(path: Path) -> None:
+    """只读检查已存在的直接父目录是否会向新普通文件继承 Darwin ACL。"""
+    if sys.platform != "darwin":
+        return
+    try:
+        with open_directory(path.parent) as parent:
+            if _inherits_file_acl(parent):
+                raise ValueError(f"目标目录会给新文件继承 ACL，无法安全替换：{path.parent}")
+    except FileNotFoundError:
+        # 有缺失的父目录时，以真实暂存文件的元数据为准。
+        return
 
 
 def check_file_metadata(fd: int, parent: int) -> os.stat_result:
