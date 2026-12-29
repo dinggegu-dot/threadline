@@ -230,7 +230,8 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
     try:
         for edit in changes:
             if edit.original is not None:
-                parts = edit.parts[:-1] + (f"{edit.parts[-1]}.backup-threadline-{stamp}",)
+                # 安装全部完成前，这份原件属于恢复点，不能被后续安装滚动清理。
+                parts = edit.parts[:-1] + (f"{edit.parts[-1]}.backup-threadline-{stamp}.recovery",)
                 saved = _write(root, parts, edit.original.data, None, 0o600, created, edit.parents)
                 backups[edit.parts] = (parts, saved, edit.parents)
         for edit in changes:
@@ -283,7 +284,19 @@ def commit(root: int, home: Path, edits: list[Edit]) -> tuple[str, list[str]]:
             parents = {part: created.get(part, identity) for part, identity in edit.parents.items()}
             with _directory(root, edit.parts[:-1], expected=parents) as parent:
                 backup = backups.get(edit.parts)
-                _prune_backups(parent, edit.parts[-1], backup[0][-1] if backup else None)
+                keep = None
+                if backup:
+                    parts, saved, _ = backup
+                    recovery = parts[-1]
+                    keep = recovery.removesuffix(".recovery")
+                    try:
+                        _match(parent, recovery, saved)
+                        os.link(recovery, keep, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                        os.unlink(recovery, dir_fd=parent)
+                    except (OSError, ValueError) as exc:
+                        warnings.append(f"安装完成，原件备份需检查：{home.joinpath(*parts)}（{exc}）")
+                        continue
+                _prune_backups(parent, edit.parts[-1], keep)
         except (OSError, ValueError) as exc:
             warnings.append(f"备份清理失败：{home.joinpath(*edit.parts)}（{exc}）")
     return stamp, warnings

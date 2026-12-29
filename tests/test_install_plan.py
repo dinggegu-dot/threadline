@@ -374,6 +374,18 @@ class InstallPlanTest(unittest.TestCase):
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(), "x = true\n")
         self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+        recovery = backups[0]
+        self.assertTrue(recovery.name.endswith(".recovery"))
+
+        # 后续安装不能滚动淘汰先前需要人工核对的原件。
+        install_local_mcp.install_all(home=self.home, hosts=["codex"])
+        self.assertEqual(recovery.read_text(), "x = true\n")
+        rolling = [path for path in cfg.parent.glob("config.toml.backup-threadline-*") if path != recovery]
+        self.assertEqual(len(rolling), 1)
+        self.assertEqual(rolling[0].read_text(), "# concurrent user change\n")
+        after = self.tree()
+        install_local_mcp.install_all(home=self.home, hosts=["codex"])
+        self.assertEqual(after, self.tree())
 
 
 if __name__ == "__main__":

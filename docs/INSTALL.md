@@ -18,6 +18,8 @@ python3 -B scripts/install_local_mcp.py --host codex
 | `claude_code` | 已有 `~/.claude.json` 或 `~/.claude/` | `~/.claude.json`，已有 `~/.claude/` 时也更新 `~/.claude/CLAUDE.md` |
 | `deepseek` | 已有桌面补丁文件 | `~/.dsh/profiles/desktop/cordis.patch.yml` |
 
+安装器默认登记 `/usr/bin/python3`。预览和写入前会验证该解释器能否导入 Threadline MCP，不启动助手。若系统 Python 不可用，可在两条命令里都加 `--python /可长期使用的路径/python3`。解释器须为 Python 3.9 或更新版本。宿主将一直使用这个绝对路径，避免选择会被清理的临时虚拟环境。以后更新时继续使用同一参数，预览会显示本次登记的解释器路径。
+
 四个宿主都用 [Python 隔离模式](https://docs.python.org/3/using/cmdline.html#cmdoption-I)和源码目录里的 [serve_mcp.py](../scripts/serve_mcp.py) 启动服务。即使用户项目也叫 `threadline`，服务仍从登记的源码启动，默认工作目录保持为宿主传入的项目。此处只控制 Python 模块的加载。实际修改文件仍由项目范围与 macOS 沙箱约束。
 
 从 5.1 升级时，重新预览并更新已连接的宿主即可采用新入口。若回退到不含该脚本的旧版本，请先停用相应服务，核对并恢复此前的服务登记，再重启宿主。保留备份之后新增的其他配置以及本机账本。
@@ -30,6 +32,6 @@ python3 -B scripts/install_local_mcp.py --host codex
 
 更新已有文件时，在同目录保留一份权限为 `0600` 的 `原文件名.backup-threadline-时间戳`。新增文件使用 `0600`。内容相同的文件无需写入，也不会产生新备份。更新的配置可能含旧版服务名 `autoloop-bridge` 或 `autoloop_bridge`，安装会用 Threadline 的服务登记替代。Codex 和 Claude Code 的手写 Markdown 保留在管理标记外。Antigravity 的规则继续使用 `trigger: always_on`，有手改的旧规则需先核对内容。另有旧版 `autoloop-dual-bridge.md` 时，可在宿主中检查它是否仍需启用。
 
-安装中途失败时，程序尝试恢复已经替换的文件，并核对文件是否被其他进程修改。发生并发写入时，程序保留相关原件备份并报告需检查的路径。对报告需检查的文件，先关闭宿主或暂停编辑，和备份逐一比较，再决定如何恢复。请在宿主停止写配置时执行安装，外部程序仍可能在最后一次核对与替换之间写入。文件替换按文件生效，进程被强制终止或掉电后需要根据配置与备份核对本次改动。
+安装中途失败时，程序尝试恢复已经替换的文件，并核对文件是否被其他进程修改。需要人工处理时，安装器报告受影响路径，原件留在同目录的 `原文件名.backup-threadline-时间戳.recovery`。后续成功安装也会保留这些恢复点。先关闭宿主或暂停编辑，对照恢复点核对受影响内容，再按项目需要恢复。确认已恢复后可手动移走该恢复点。请在宿主停止写配置时执行安装，外部程序仍可能在最后一次核对与替换之间写入。文件替换按文件生效，进程被强制终止或掉电后需要根据配置与备份核对本次改动。
 
 完成连接后，在合入对端工单前先用 `peer_apply(action="preview")` 查看变更。用户确认后用 `peer_apply(action="apply")` 传入原工单 ID 和预览返回的 `review_token`。

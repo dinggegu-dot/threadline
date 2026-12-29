@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,7 @@ from scripts.install_toml import update_codex_toml
 
 
 HOSTS = ("antigravity", "codex", "claude_code", "deepseek")
+SYSTEM_PYTHON = "/usr/bin/python3"
 MARKERS = ("<!-- THREADLINE_INTEROP_START -->", "<!-- THREADLINE_INTEROP_END -->")
 LEGACY_MARKERS = ("<!-- AUTOLOOP_DUAL_BRIDGE_START -->", "<!-- AUTOLOOP_DUAL_BRIDGE_END -->")
 
@@ -113,19 +115,44 @@ def _bad_json_constant(_: str):
     raise ValueError("JSON 含非法数字常量")
 
 
-def _server(host: str, repo: str) -> dict:
+def _check_python(executable: str, home: Path) -> None:
+    """用宿主实际使用的 Python 选项预检，不启动 MCP、宿主或助手。"""
+    if not (REPO_ROOT / "scripts/serve_mcp.py").is_file():
+        raise ValueError("缺少 scripts/serve_mcp.py，请先恢复完整的 Threadline 源码。")
+    check = (
+        "import sys\n"
+        "if sys.version_info < (3, 9): raise SystemExit(3)\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from threadline.mcp_server import main\n"
+        "print('threadline-mcp-ready')\n"
+    )
+    hint = "请用 --python 指定长期可用的 Python 3.9+ 绝对路径。"
+    try:
+        process = subprocess.run(
+            [executable, "-I", "-B", "-X", "utf8", "-c", check, str(REPO_ROOT)],
+            env={**os.environ, "HOME": str(home)}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"无法启动 MCP 使用的 Python {executable}（{type(exc).__name__}）。{hint}") from exc
+    if process.returncode or process.stdout.strip() != b"threadline-mcp-ready":
+        reason = "版本低于 3.9" if process.returncode == 3 else "无法加载 Threadline MCP"
+        raise ValueError(f"MCP 使用的 Python {executable} {reason}。{hint}")
+
+
+def _server(host: str, repo: str, python: str) -> dict:
     return {
-        "command": "/usr/bin/python3",
+        "command": python,
         "args": ["-I", "-B", "-X", "utf8", str(Path(repo) / "scripts/serve_mcp.py"), "--runtime", host],
         "env": {"PYTHONUTF8": "1"},
     }
 
 
-def _json_config(text: str, host: str, repo: str) -> str:
+def _json_config(text: str, host: str, repo: str, python: str) -> str:
     data = json.loads(text, object_pairs_hook=_json_pairs, parse_constant=_bad_json_constant) if text else {}
     if not isinstance(data, dict) or not isinstance(data.get("mcpServers", {}), dict):
         raise ValueError("JSON 须为对象，mcpServers 须为对象")
-    server = _server(host, repo)
+    server = _server(host, repo, python)
     if host == "claude_code":
         server = {"type": "stdio", **server}
     servers = data.setdefault("mcpServers", {})
@@ -137,11 +164,11 @@ def _json_config(text: str, host: str, repo: str) -> str:
     return (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").replace("\n", newline)
 
 
-def _codex_config(text: str, repo: str) -> str:
-    server = _server("codex", repo)
+def _codex_config(text: str, repo: str, python: str) -> str:
+    server = _server("codex", repo, python)
     block = (
         "[mcp_servers.threadline]\n"
-        f'command = {json.dumps(server["command"])}\n'
+        f'command = {json.dumps(server["command"], ensure_ascii=False)}\n'
         f'args = {json.dumps(server["args"], ensure_ascii=False)}\n'
         "startup_timeout_sec = 20\n"
         "tool_timeout_sec = 240\n\n"
@@ -151,8 +178,8 @@ def _codex_config(text: str, repo: str) -> str:
     return update_codex_toml(text, block)
 
 
-def _dsh_mcp_yaml_block(repo_str: str) -> str:
-    server = _server("deepseek", repo_str)
+def _dsh_mcp_yaml_block(repo_str: str, python: str) -> str:
+    server = _server("deepseek", repo_str, python)
     return (
         "# THREADLINE_MCP_START\n"
         "- insert:\n"
@@ -161,7 +188,7 @@ def _dsh_mcp_yaml_block(repo_str: str) -> str:
         "      config:\n"
         "        transport: stdio\n"
         "        serverName: threadline\n"
-        f'        command: {json.dumps(server["command"])}\n'
+        f'        command: {json.dumps(server["command"], ensure_ascii=False)}\n'
         f'        args: {json.dumps(server["args"], ensure_ascii=False)}\n'
         "        env:\n"
         f'          PYTHONUTF8: {json.dumps(server["env"]["PYTHONUTF8"])}\n'
@@ -233,7 +260,7 @@ def _check_dsh_patch(text: str) -> None:
             raise ValueError("DSH 补丁含未受管的 mcp-threadline 项")
 
 
-def _dsh_config(text: str, repo: str) -> str:
+def _dsh_config(text: str, repo: str, python: str) -> str:
     current = _marked_span(text, _DSH_MARKERS, markdown=False)
     legacy = _marked_span(text, _DSH_LEGACY, markdown=False)
     if current and legacy and not (legacy[1] < current[0] or current[1] < legacy[0]):
@@ -245,7 +272,7 @@ def _dsh_config(text: str, repo: str) -> str:
         _check_dsh_patch(other)
     elif current or legacy:
         raise ValueError("DSH 补丁同时包含空列表和受管补丁段")
-    block = _dsh_mcp_yaml_block(repo)
+    block = _dsh_mcp_yaml_block(repo, python)
     if legacy:
         text = _replace_span(text, legacy, "" if current else block)
         current = _marked_span(text, _DSH_MARKERS, markdown=False)
@@ -261,7 +288,7 @@ def _parts(path: str) -> tuple[str, ...]:
     return tuple(path.split("/"))
 
 
-def _plan(root: int, home: Path, selected: set[str]) -> tuple[list[Edit], list[str]]:
+def _plan(root: int, home: Path, selected: set[str], python: str) -> tuple[list[Edit], list[str]]:
     repo = str(REPO_ROOT)
     edits = []
     registered = []
@@ -284,46 +311,52 @@ def _plan(root: int, home: Path, selected: set[str]) -> tuple[list[Edit], list[s
 
     if "antigravity" in selected and is_directory(root, (".gemini",)):
         add("antigravity_mcp", ".gemini/config/mcp_config.json",
-            lambda raw: _json_config(raw, "antigravity", repo))
+            lambda raw: _json_config(raw, "antigravity", repo, python))
         add("antigravity_rule", ".gemini/config/rules/threadline-interop.md", _agy_rule)
         registered.append("antigravity")
 
     if "codex" in selected and is_directory(root, (".codex",)):
-        add("codex_toml", ".codex/config.toml", lambda raw: _codex_config(raw, repo))
+        add("codex_toml", ".codex/config.toml", lambda raw: _codex_config(raw, repo, python))
         add("codex_agents", ".codex/AGENTS.md", _shared_markdown)
         registered.append("codex")
 
     if "claude_code" in selected:
         claude_dir = is_directory(root, (".claude",))
         if claude_dir or snapshot(root, (".claude.json",)) is not None:
-            add("claude_json", ".claude.json", lambda raw: _json_config(raw, "claude_code", repo))
+            add("claude_json", ".claude.json", lambda raw: _json_config(raw, "claude_code", repo, python))
             if claude_dir:
                 add("claude_md", ".claude/CLAUDE.md", _shared_markdown)
             registered.append("claude_code")
 
     patch = ".dsh/profiles/desktop/cordis.patch.yml"
     if "deepseek" in selected and snapshot(root, _parts(patch)) is not None:
-        add("dsh_desktop_patch", patch, lambda raw: _dsh_config(raw, repo))
+        add("dsh_desktop_patch", patch, lambda raw: _dsh_config(raw, repo, python))
         registered.append("deepseek")
 
     return edits, registered
 
 
 def install_all(*, home: Path | None = None, dry_run: bool = False,
-                hosts: list[str] | tuple[str, ...] | None = None) -> dict[str, object]:
+                hosts: list[str] | tuple[str, ...] | None = None,
+                python: str | Path = SYSTEM_PYTHON) -> dict[str, object]:
     selected = set(HOSTS if hosts is None else hosts)
     unknown = selected.difference(HOSTS)
     if unknown:
         raise ValueError(f"不支持的宿主：{', '.join(sorted(unknown))}")
+    if not Path(python).is_absolute():
+        raise ValueError("--python 需要长期可用的 Python 3.9+ 绝对路径")
+    python = os.fspath(python)
     home = Path(os.path.abspath(home or Path.home()))
     # 接受 macOS /tmp、/var 自带别名，其他祖先路径逐层拒绝软链。
     if sys.platform == "darwin" and len(home.parts) > 2 and home.parts[1] in ("tmp", "var"):
         home = Path("/private").joinpath(*home.parts[1:])
     with open_home(home, write=not dry_run) as root:
-        edits, registered = _plan(root, home, selected)
+        edits, registered = _plan(root, home, selected, python)
+        if registered:
+            _check_python(python, home)
         plan = [{"target": edit.label, "path": str(home.joinpath(*edit.parts)), "action": edit.action,
                  "backup": edit.action == "update"} for edit in edits]
-        result = {"dry_run": dry_run, "repo": str(REPO_ROOT), "registered": registered,
+        result = {"dry_run": dry_run, "repo": str(REPO_ROOT), "python": python, "registered": registered,
                   "skipped": [host for host in HOSTS if host in selected and host not in registered],
                   "plan": plan}
         if dry_run:
@@ -340,9 +373,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="预检并注册 Threadline 5.2 MCP")
     parser.add_argument("--dry-run", action="store_true", help="列出新增、更新或无需修改的目标")
     parser.add_argument("--host", action="append", choices=HOSTS, help="仅检查指定宿主，可重复传入")
+    parser.add_argument("--python", default=SYSTEM_PYTHON,
+                        help="宿主长期使用的 Python 3.9+ 绝对路径（默认 /usr/bin/python3）")
     args = parser.parse_args()
     try:
-        result = install_all(dry_run=args.dry_run, hosts=args.host)
+        result = install_all(dry_run=args.dry_run, hosts=args.host, python=args.python)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Threadline 安装中止：{exc}", file=sys.stderr)
         return 1
@@ -350,6 +385,8 @@ def main() -> int:
         print("未检测到可安装的宿主。请先启动所选宿主完成初始化，再运行 --dry-run。", file=sys.stderr)
         return 1
     print("Threadline 5.2 安装预览" if args.dry_run else "Threadline 5.2 安装完成")
+    if result["registered"]:
+        print(f"  MCP 启动解释器 {result['python']}")
     for item in result["plan"]:
         action = {"create": "新增", "update": "更新", "unchanged": "无需修改"}[item["action"]]
         backup = "（备份原件）" if item["backup"] else ""

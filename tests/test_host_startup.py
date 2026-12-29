@@ -89,3 +89,29 @@ class HostStartupTests(unittest.TestCase):
                     self.assertEqual(replies[3]["result"], {})
             self.assertEqual(sorted(str(p.relative_to(project)) for p in project.rglob("*")),
                              ["threadline", "threadline/__init__.py"])
+
+    def test_explicit_stable_python_is_used_by_all_hosts_and_checked_before_writes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve()
+            for folder in (".gemini", ".codex", ".claude", ".dsh/profiles/desktop"):
+                (home / folder).mkdir(parents=True)
+            (home / ".dsh/profiles/desktop/cordis.patch.yml").write_text("[]\n")
+            missing = home / "missing-python"
+            for dry_run in (True, False):
+                with self.assertRaisesRegex(ValueError, "无法启动.*--python"):
+                    installer.install_all(home=home, dry_run=dry_run, python=missing)
+                with self.assertRaisesRegex(ValueError, "无法加载.*--python"):
+                    installer.install_all(home=home, dry_run=dry_run, python="/usr/bin/true")
+                self.assertFalse((home / ".codex/config.toml").exists())
+                self.assertFalse((home / ".gemini/config").exists())
+
+            # 保持稳定入口路径，包括指向正式解释器的符号链接。
+            python = home / "Python 长期入口 𠮷"
+            python.symlink_to(Path(sys.executable).resolve())
+            preview = installer.install_all(home=home, dry_run=True, python=python)
+            self.assertEqual(preview["python"], str(python))
+            self.assertFalse((home / ".claude.json").exists())
+            actual = installer.install_all(home=home, python=python)
+            self.assertEqual(preview["plan"], actual["plan"])
+            self.assertEqual({server["command"] for server in _host_commands(home).values()}, {str(python)})
+            self.assertEqual(installer.install_all(home=home, python=python)["changed_files"], [])
