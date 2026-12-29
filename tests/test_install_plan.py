@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import install_files, install_local_mcp
+from threadline import file_metadata
 
 
 class InstallPlanTest(unittest.TestCase):
@@ -231,11 +232,11 @@ class InstallPlanTest(unittest.TestCase):
                 return len(names)
             return flistxattr
 
-        with patch.object(install_files._libc, "flistxattr",
+        with patch.object(file_metadata._libc, "flistxattr",
                           side_effect=attr_list(b"com.apple.provenance.local\0")):
             with self.assertRaisesRegex(ValueError, "xattr"):
                 install_local_mcp.install_all(home=self.home, dry_run=True, hosts=["codex"])
-        with patch.object(install_files._libc, "flistxattr",
+        with patch.object(file_metadata._libc, "flistxattr",
                           side_effect=attr_list(b"com.apple.provenance\0")):
             preview = install_local_mcp.install_all(home=self.home, dry_run=True, hosts=["codex"])
             result = install_local_mcp.install_all(home=self.home, hosts=["codex"])
@@ -259,6 +260,53 @@ class InstallPlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             install_local_mcp.install_all(home=self.home, hosts=["codex"])
         self.assertEqual(real.read_text(), "contents")
+
+    def test_shared_metadata_check_is_read_only_and_allows_missing_path(self):
+        path = self.write("subdir/original", "original")
+        before = path.stat()
+        file_metadata.check_replaceable(path)
+        file_metadata.check_replaceable(self.home / "missing" / "new")
+        after = path.stat()
+        self.assertEqual((before.st_ino, before.st_atime_ns, before.st_ctime_ns),
+                         (after.st_ino, after.st_atime_ns, after.st_ctime_ns))
+        self.assertFalse((self.home / "missing").exists())
+        hardlink = self.home / "hardlink"
+        os.link(path, hardlink)
+        with self.assertRaisesRegex(ValueError, "硬链接"):
+            file_metadata.check_replaceable(path)
+        hardlink.unlink()
+        symlink = self.home / "symlink"
+        symlink.symlink_to(path)
+        with self.assertRaisesRegex(ValueError, "符号链接"):
+            file_metadata.check_replaceable(symlink)
+        symlink.unlink()
+        symlink.symlink_to(path.parent, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            file_metadata.check_replaceable(symlink / path.name)
+        path.chmod(0o1755)
+        with self.assertRaisesRegex(ValueError, "权限"):
+            file_metadata.check_replaceable(path)
+        fifo = self.home / "fifo"
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(ValueError, "普通文件"):
+            file_metadata.check_replaceable(fifo)
+        self.assertEqual(path.read_text(), "original")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACL / xattr")
+    def test_shared_metadata_check_rejects_without_modifying_acl_or_xattr(self):
+        path = self.write("original", "original")
+        subprocess.run(["/bin/chmod", "+a", "everyone deny write", str(path)], check=True)
+        subprocess.run(["/usr/bin/xattr", "-w", "user.threadline-fixture", "keep", str(path)], check=True)
+        acl = subprocess.check_output(["/bin/ls", "-lde", str(path)])
+        before = path.stat()
+        with self.assertRaisesRegex(ValueError, "ACL.*xattr"):
+            file_metadata.check_replaceable(path)
+        after = path.stat()
+        self.assertEqual((before.st_ino, before.st_mode, before.st_atime_ns, before.st_ctime_ns),
+                         (after.st_ino, after.st_mode, after.st_atime_ns, after.st_ctime_ns))
+        self.assertEqual(subprocess.check_output(["/usr/bin/xattr", "-p", "user.threadline-fixture", str(path)]),
+                         b"keep\n")
+        self.assertEqual(subprocess.check_output(["/bin/ls", "-lde", str(path)]), acl)
 
     def test_replaced_parent_is_rejected_before_first_write(self):
         gemini = self.home / ".gemini"
