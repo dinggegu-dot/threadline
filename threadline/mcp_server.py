@@ -14,6 +14,7 @@ import math
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 from . import __version__, normalize_runtime
@@ -21,7 +22,7 @@ from .config import BridgePaths, redact_secrets
 from .drivers import DriverInvocationError
 # 仍从这里导出 5.1 调用方使用的工具表和校验函数。
 from .tools import TOOLS, TOOLS_BY_NAME, build_tools, invoke_tool, operation_failed, _validate_tool_args
-from .tool_output import tool_text as _tool_text
+from .tool_output import sync_text, tool_text as _tool_text
 from .service import BridgeService
 
 
@@ -77,10 +78,21 @@ class McpSession:
                 "content": [{"type": "text", "text": _tool_text({"error": f"unknown_tool: {name}"})}],
             }
         try:
-            payload = invoke_tool(self.service, name, args)
+            # MCP 有字节上限。先生成最终文本，再按 ID 签收，避免误签收并发新消息。
+            ack = name == "peer_sync_context" and args.get("mark_inbox_read", True) is True
+            payload = invoke_tool(self.service, name, {**args, "mark_inbox_read": False} if ack else args)
+            if name == "peer_sync_context" and payload.get("inbox_messages"):
+                text, ids = sync_text(payload)
+                if ack and ids:
+                    self.service.ledger.inbox_for_runtime(
+                        Path(payload["workspace"]), self.service.host_runtime, mark_read=True,
+                        message_ids=ids, limit=len(ids),
+                    )
+            else:
+                text = _tool_text(payload)
             return {
                 "isError": operation_failed(payload),
-                "content": [{"type": "text", "text": _tool_text(payload)}],
+                "content": [{"type": "text", "text": text}],
             }
         except DriverInvocationError as exc:
             return {

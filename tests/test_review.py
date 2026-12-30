@@ -87,6 +87,17 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual((self.ws / "obsolete").read_bytes(), b"out")
                 self.assertFalse(list(self.paths.worktrees_dir.iterdir()))
 
+    def test_old_changes_do_not_count_as_revision(self):
+        self.delegate()
+        self.driver.step_handlers = [lambda root, kw: {"summary": "done"}]
+        result = self.svc.peer_iterate(self.ws, "replace ONE with NEW", auto_fix_rounds=0)
+        self.assertEqual(result["status"], "needs_revision")
+        self.assertFalse(result["gate_report"]["round_traces"][0]["round_changed"])
+        preview = self.preview()
+        self.assertFalse(preview["can_apply"])
+        self.assertIn("本轮", preview["reason"])
+        self.assertEqual(self.path.read_text(), self.original)
+
     def test_confirmation_is_bound_to_main_state_round_and_sandbox(self):
         self.delegate()
         token = self.preview()["review_token"]
@@ -95,7 +106,13 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "过期"):
             self.act("apply", review_token=token)
         extra.unlink()
-        self.svc.peer_iterate(self.ws, "keep this version")
+        # 两次有效返工后内容与第一版完全相同，旧确认仍不能跨轮次复用。
+        def revise(root, kw):
+            (root / "note").write_text("intermediate")
+            return {"summary": "new draft"}
+        self.driver.step_handlers.extend([revise, self.change])
+        self.svc.peer_iterate(self.ws, "revise")
+        self.svc.peer_iterate(self.ws, "restore first version")
         with self.assertRaisesRegex(ValueError, "过期"):
             self.act("apply", review_token=token)
         token = self.preview()["review_token"]

@@ -187,6 +187,32 @@ def _add_field(out: _Compact, key: str, value: Any) -> None:
             out.add(key, clipped)
 
 
+def sync_text(payload: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+    """按实际 UTF-8 字节选取整条消息。仅返回可随正文一起签收的 ID。"""
+    rows = payload["inbox_messages"]
+    raw = _encode(payload)
+    if len(raw.encode("utf-8")) <= _MAX_TOOL_BYTES:
+        return raw, tuple(row["id"] for row in rows)
+
+    page = _fields(payload, ("host_runtime", "synced_from", "workspace", "safety_note"))
+    page.update(truncated=True, inbox_messages=[], inbox_hint=(
+        "未返回的消息仍未读。再次同步可读下一批，单条过长请在同一账本用 "
+        "python3 -B -m threadline --runtime <host_runtime> sync --workspace <workspace> 查看全文。"
+    ))
+    remaining = _MAX_TOOL_BYTES - len(_encode(page).encode("utf-8"))
+    if remaining < 0:
+        return tool_text(payload), ()
+    chosen = page["inbox_messages"]
+    for row in rows:
+        cost = len(_encode(row).encode("utf-8")) + bool(chosen)
+        if cost <= remaining:
+            chosen.append(row)
+            remaining -= cost
+    if len(chosen) == len(rows):
+        del page["inbox_hint"]
+    return _encode(page), tuple(row["id"] for row in chosen)
+
+
 def tool_text(payload: dict[str, Any]) -> str:
     """尽量保留回执、状态和列表 ID，超长时仍返回合法 JSON。"""
     raw = _encode(payload)

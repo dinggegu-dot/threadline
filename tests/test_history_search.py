@@ -9,6 +9,8 @@ from unittest.mock import patch
 from test_readers import _build_fake_codex_dbs
 from threadline.config import BridgePaths
 from threadline.ledger import BridgeLedger
+from threadline.mcp_server import McpSession
+from threadline.tool_output import sync_text
 from threadline.service import BridgeService
 
 
@@ -33,6 +35,67 @@ class HistorySearchTests(unittest.TestCase):
 
     def search(self, query, **kw):
         return self.svc.peer_search_history(self.ws, query, runtime="codex", **kw)
+
+    def test_latest_filters_before_limiting(self):
+        target = self.record("main task")
+        for _ in range(21):
+            self.record("separate project", workspace=self.other)
+        with sqlite3.connect(str(self.ledger.db_path)) as conn:
+            conn.execute("UPDATE exchanges SET project_key = ?", (target["project_key"],))
+        self.assertEqual(self.ledger.latest_replyable_exchange(self.ws)["id"], target["id"])
+        self.assertEqual(self.ledger.recent_for_workspace(self.ws, limit=0), [])
+
+    def sync(self, **kwargs):
+        result = McpSession(self.svc)._call_tool({
+            "name": "peer_sync_context", "arguments": {"workspace": str(self.ws), **kwargs},
+        })
+        self.assertFalse(result["isError"])
+        text = result["content"][0]["text"]
+        self.assertLessEqual(len(text.encode()), 32768)
+        return json.loads(text)
+
+    def post(self, body):
+        return self.ledger.post_message(self.ws, from_runtime="codex", to_runtime="antigravity",
+                                        subject="handoff", body=body)["id"]
+
+    def test_only_complete_messages_are_read_and_pulse_counts_all(self):
+        ids = {self.post("甲" * 1000 + str(i) + "END") for i in range(12)}
+        self.ledger.post_message(self.other, from_runtime="codex", to_runtime="antigravity",
+                                 subject="private", body="other")
+        self.sync(mark_inbox_read=False)
+        while ids:
+            pulse = self.ledger.unread_inbox_pulse(self.ws, "antigravity")
+            self.assertEqual(pulse["unread_count"], len(ids))
+            messages = self.sync()["inbox_messages"]
+            self.assertTrue(messages)
+            for row in messages:
+                self.assertIn("END", row["body_evidence"])
+                ids.remove(row["id"])
+        self.assertFalse(self.ledger.unread_inbox_pulse(self.ws, "antigravity"))
+
+    def test_new_arrival_during_render_stays_unread(self):
+        old = self.post("old")
+
+        def render(payload):
+            self.post("new")
+            return sync_text(payload)
+
+        with patch("threadline.mcp_server.sync_text", side_effect=render):
+            self.assertEqual(self.sync()["inbox_messages"][0]["id"], old)
+        rows = self.sync()["inbox_messages"]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("new", rows[0]["body_evidence"])
+
+    def test_oversized_message_stays_available_to_unbounded_sync(self):
+        small = self.post("small")
+        large = self.post("甲" * 12000 + "END")
+        data = self.sync()
+        self.assertTrue(data["truncated"])
+        self.assertIn("sync", data["inbox_hint"])
+        self.assertEqual([m["id"] for m in data["inbox_messages"]], [small])
+        rows = self.svc.peer_sync_context(self.ws)["inbox_messages"]
+        self.assertEqual([m["id"] for m in rows], [large])
+        self.assertIn("END", rows[0]["body_evidence"])
 
     def test_literal_hits_survive_more_recent_wildcard_and_unauthorized_rows(self):
         target = self.record(r"old_flag 100% Straße \路径")

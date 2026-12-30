@@ -55,6 +55,12 @@ The last command prints JSON. A blocked preview is a successful query with `can_
 
 If you forget an ID, try `python3 -B -m threadline search 'old_flag' --workspace /path/to/project`. The search treats underscores and percent signs literally. Results cover matching exchanges, active pins and recent sessions. It checks up to 20 sessions per runtime and uses bounded excerpts for file-based histories. Each exchange includes its ID and the field that matched.
 
+## Read long handoffs and check revisions
+
+If `peer_sync_context` returns a partial batch, sync again for the remaining messages. By default, only messages whose full text fits in the response are marked as read. If a single message exceeds the MCP limit, run the CLI with the receiving host and the same ledger. For example, to preview the Codex inbox without marking messages as read, run `python3 -B -m threadline --runtime codex sync --workspace /path/to/project --keep-unread`. Omit `--keep-unread` to mark the returned messages as read.
+
+For code revisions, check `round_changed` in the gate report. The file count covers the cumulative changes in the isolated copy. A revision that leaves the previous result unchanged requires another review, even when that count is positive.
+
 ## Verify a checkout
 
 ```bash
