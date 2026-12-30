@@ -2811,6 +2811,7 @@ class BridgeService:
             extra_read_paths=self._driver_extra_read_paths(target, edit_context.related_for_edit(sb_meta, linked), ()),
             image_paths=(),
             initial_resume_sid=resume_sid,
+            revision=True,
             touch_files=effective_touch,
             cooperative_files=tuple(spec.get("cooperative_files", [])),
             forbidden_files=effective_forbid,

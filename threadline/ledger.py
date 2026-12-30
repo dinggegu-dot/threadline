@@ -392,19 +392,14 @@ class BridgeLedger:
             k_ph = ",".join("?" for _ in kinds)
             sql += f" AND kind IN ({k_ph})"
             params.extend(kinds)
-        sql += " ORDER BY created_at DESC LIMIT ?"
-        params.append(max(limit * 3, 20))
+        sql += " AND tl_authorized(workspace) ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(max(0, limit))
         conn = self._connect()
-        out: list[dict[str, Any]] = []
         try:
-            for r in conn.execute(sql, params):
-                if is_auth(r["workspace"]):
-                    out.append(self._row_to_dict(r))
-                    if len(out) >= limit:
-                        break
+            conn.create_function("tl_authorized", 1, is_auth)
+            return [self._row_to_dict(r) for r in conn.execute(sql, params)]
         finally:
             conn.close()
-        return out
 
     def latest_replyable_exchange(
         self,
@@ -1020,6 +1015,40 @@ class BridgeLedger:
             "read_by": [],
         }
 
+    def _inbox_rows(self, conn, workspace, runtime, linked_workspaces, *,
+                    include_global=True, unread_only=True, message_ids=None, preview=False):
+        """签收、正文与计数共用同一可见范围，脉冲不加载整篇正文。"""
+        group = self._workspace_group(workspace, linked_workspaces)
+        pkeys = _group_project_keys(group, include_global=include_global)
+        is_auth = _make_group_authorizer(group)
+        ph = ",".join("?" for _ in pkeys)
+        fields = "workspace,scope,to_runtime,from_runtime,read_by_json,subject,substr(body,1,60) AS body" if preview else "*"
+        sql = f"SELECT {fields} FROM inbox_messages WHERE project_key IN ({ph})"
+        if message_ids is not None:
+            if not message_ids:
+                return
+            sql += " AND id IN (" + ",".join("?" for _ in message_ids) + ")"
+            pkeys.extend(message_ids)
+        for r in conn.execute(sql + " ORDER BY created_at DESC, rowid DESC", pkeys):
+            target = str(r["to_runtime"])
+            sender = str(r["from_runtime"])
+            if target == "*":
+                if sender == runtime:
+                    continue
+            elif target != runtime:
+                continue
+            row_scope = r["scope"] if "scope" in r.keys() else "project"
+            if row_scope != "global" and not is_auth(r["workspace"]):
+                continue
+            try:
+                read_by = list(json.loads(r["read_by_json"] or "[]"))
+            except ValueError:
+                read_by = []
+            is_unread = runtime not in read_by
+            if unread_only and not is_unread:
+                continue
+            yield r, read_by, is_unread
+
     def inbox_for_runtime(
         self,
         workspace: Path,
@@ -1030,11 +1059,10 @@ class BridgeLedger:
         mark_read: bool = False,
         include_global: bool = True,
         limit: int = 15,
+        message_ids: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
-        group = self._workspace_group(workspace, linked_workspaces)
-        pkeys = _group_project_keys(group, include_global=include_global)
-        is_auth = _make_group_authorizer(group)
-        ph = ",".join("?" for _ in pkeys)
+        if limit <= 0:
+            return []
         conn = self._connect()
         out: list[dict[str, Any]] = []
         updates: list[tuple[str, str]] = []
@@ -1042,28 +1070,10 @@ class BridgeLedger:
             if mark_read:
                 # 读和写必须在同一事务中，避免同时签收广播时覆盖另一端的已读列表。
                 conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute(
-                f"SELECT * FROM inbox_messages WHERE project_key IN ({ph}) ORDER BY created_at DESC",
-                pkeys,
-            )
-            for r in cur:
-                target = str(r["to_runtime"])
-                sender = str(r["from_runtime"])
-                if target == "*":
-                    if sender == runtime:
-                        continue
-                elif target != runtime:
-                    continue
-                row_scope = r["scope"] if "scope" in r.keys() else "project"
-                if row_scope != "global" and not is_auth(r["workspace"]):
-                    continue
-                try:
-                    read_by = list(json.loads(r["read_by_json"] or "[]"))
-                except ValueError:
-                    read_by = []
-                is_unread = runtime not in read_by
-                if unread_only and not is_unread:
-                    continue
+            for r, read_by, is_unread in self._inbox_rows(
+                conn, workspace, runtime, linked_workspaces, include_global=include_global,
+                unread_only=unread_only, message_ids=message_ids,
+            ):
                 if mark_read and is_unread:
                     read_by.append(runtime)
                     updates.append((json.dumps(read_by, ensure_ascii=False), r["id"]))
@@ -1072,9 +1082,9 @@ class BridgeLedger:
                     "created_at": r["created_at"],
                     "created_iso": r["created_iso"],
                     "workspace": r["workspace"],
-                    "scope": row_scope,
-                    "from_runtime": sender,
-                    "to_runtime": target,
+                    "scope": r["scope"],
+                    "from_runtime": r["from_runtime"],
+                    "to_runtime": r["to_runtime"],
                     "subject": r["subject"],
                     "body": r["body"],
                     "related_exchange_id": r["related_exchange_id"],
@@ -1097,26 +1107,26 @@ class BridgeLedger:
         *,
         linked_workspaces: Iterable[Path] = (),
     ) -> dict[str, Any]:
-        """亚毫秒级未读消息脉冲探测（供工具响应头零开销主动提醒）。"""
-        msgs = self.inbox_for_runtime(
-            workspace,
-            runtime,
-            linked_workspaces=linked_workspaces,
-            unread_only=True,
-            mark_read=False,
-            include_global=True,
-            limit=5,
-        )
+        """按当前宿主统计全部可见未读记录。"""
+        count = 0
+        senders = set()
+        latest = ""
+        conn = self._connect()
+        try:
+            for row, _, _ in self._inbox_rows(conn, workspace, runtime, linked_workspaces, preview=True):
+                if not count:
+                    latest = row["subject"] or row["body"]
+                count += 1
+                senders.add(row["from_runtime"])
+        finally:
+            conn.close()
         running_jobs = self.count_jobs(workspace, linked_workspaces=linked_workspaces, statuses=("queued", "running"))
-        if not msgs and running_jobs == 0:
-            return {}
-        senders = sorted({m["from_runtime"] for m in msgs})
         pulse: dict[str, Any] = {}
-        if msgs:
-            pulse["unread_count"] = len(msgs)
-            pulse["from_runtimes"] = senders
-            pulse["latest_subject"] = msgs[0]["subject"] or msgs[0]["body"][:60]
-            pulse["hint"] = f"有 {len(msgs)} 条来自 {', '.join(senders)} 的未读交接消息，调用 peer_sync_context 查收。"
+        if count:
+            pulse["unread_count"] = count
+            pulse["from_runtimes"] = sorted(senders)
+            pulse["latest_subject"] = latest
+            pulse["hint"] = f"有 {count} 条来自 {', '.join(sorted(senders))} 的未读交接消息，调用 peer_sync_context 查收。"
         if running_jobs:
             pulse["running_jobs"] = running_jobs
         return pulse

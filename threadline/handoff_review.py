@@ -60,6 +60,8 @@ def failed_review(head: dict) -> dict:
     elif ((head.get("spec") or {}).get("output_mode") != "prose"
           and not (head.get("snapshot") or {}).get("changed_files")):
         messages.append("没有可写回的文件改动，请在隔离区完成修改。")
+    elif report.get("round_changed") is False and (head.get("spec") or {}).get("output_mode") != "prose":
+        messages.append("本轮没有新增改动，现有差异来自之前的施工。请核对返工要求。")
 
     if verification.get("passed") is False or report.get("verify_passed") is False:
         failures = [(i, item) for i, item in enumerate(verification.get("results") or [], 1)

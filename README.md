@@ -85,13 +85,13 @@ python3 -B -m threadline review fix-total --workspace /path/to/project
 | 工具 | 用途 | `readOnlyHint` | `openWorldHint` | 主要影响 |
 |---|---|---|---|---|
 | `bridge_status` | 查看已接入的助手和任务状态 | `true` | `false` | 本机探测与缓存 |
-| `peer_sync_context` | 读取工作进度、约定与未读消息 | `false` | `false` | 默认标记收件箱已读 |
+| `peer_sync_context` | 读取工作进度、约定与未读消息 | `false` | `false` | 默认仅将返回全文的消息标为已读。MCP 超长时可重复同步，单条超限用同一宿主的 CLI `sync` 查看 |
 | `peer_audit` | 请另一端独立审阅 | `true` | `true` | 对端会话、本机账本 |
 | `peer_optimize` | 获得方案或文稿 | `true` | `true` | 对端会话、本机账本 |
 | `peer_reply` | 继续讨论上轮结果 | `true` | `true` | 对端会话、本机账本 |
 | `peer_panel` | 多端审阅同一批材料 | `true` | `true` | 分别记录成功和失败 |
 | `peer_delegate` | 隔离修改与验收 | `false` | `true` | 副本、账本、运行日志 |
-| `peer_iterate` | 在原副本返工 | `false` | `true` | 副本、账本、运行日志 |
+| `peer_iterate` | 在原副本返工，代码模式本轮无新改动时要求修订 | `false` | `true` | 副本、账本、运行日志 |
 | `peer_elevate` | 改进界面或文稿 | `false` | `true` | 副本、临时截图、账本 |
 | `peer_apply` | 列单、预览、合入、撤回、丢弃、清理 | `false` | `false` | 只有显式 apply 和 undo 会写项目 |
 | `peer_try_in_worktree` | 兼容旧版 Git 试改 | `false` | `true` | 显式 apply 才会写项目 |

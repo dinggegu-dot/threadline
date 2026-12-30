@@ -21,7 +21,7 @@ def _format_gate_bounce_prompt(
 ) -> str:
     issues: list[str] = []
     if empty_change:
-        issues.append("- 尚未检测到任何实际文件变更，请直接在当前隔离目录内落盘代码/文稿修改，不要只给口头建议。")
+        issues.append("- 本轮没有产生可交付的新改动，请核对要求并在当前隔离目录内完成修改。")
     if scope_locks.get("forbidden_hits"):
         issues.append(
             f"- 触碰了契约严禁修改的文件：{', '.join(scope_locks['forbidden_hits'])}（请立即将其恢复至基线原状）。"
@@ -70,6 +70,7 @@ def run_supervised_rounds(
     max_auto_fix: int,
     timeout_sec: int,
     cooperative_files: tuple[str, ...] = (),
+    revision: bool = False,
     progress_cb=None,
 ) -> dict[str, Any]:
     """在隔离沙箱内执行首轮调用 + 最多 max_auto_fix 轮确定性硬门禁自动打回（带环境死卡与无进展熔断）。"""
@@ -88,6 +89,10 @@ def run_supervised_rounds(
     last_scope: dict[str, Any] = {}
     last_verify: dict[str, Any] = {}
 
+    # 返工沿用旧副本，不能把前一次的成果算作本次交付。
+    before = (compute_sandbox_changeset(sb_root, sb_meta, max_diff_chars=0)["digest"]
+              if revision and output_mode == "code" else None)
+    start_digest = before
     while True:
         attempt_idx = bounces_used + 1
         if progress_cb is not None:
@@ -137,11 +142,17 @@ def run_supervised_rounds(
             check_delivery_unchanged(sb_root, sb_meta, last_cs["digest"], "验收命令")
 
         pushback_txt = str((run.structured or {}).get("pushback") or "").strip() if output_mode == "code" else ""
-        empty_change = output_mode == "code" and not last_cs["modified_or_added"] and not last_cs["deleted"]
+        has_changes = bool(last_cs["modified_or_added"] or last_cs["deleted"])
+        round_changed = last_cs["digest"] != before if before is not None else has_changes
+        before = last_cs["digest"]
+        empty_change = output_mode == "code" and (
+            not has_changes or not round_changed or last_cs["digest"] == start_digest
+        )
         gate_passed = last_scope["passed"] and last_verify["passed"] and not empty_change and not pushback_txt
 
         round_traces.append({
             "attempt": attempt_idx,
+            "round_changed": round_changed,
             "duration_ms": run.duration_ms,
             "changed_files_count": len(last_cs["modified_or_added"]) + len(last_cs["deleted"]),
             "scope_ok": last_scope["scope_ok"],
@@ -164,7 +175,7 @@ def run_supervised_rounds(
             ",".join(last_scope.get("forbidden_hits") or []),
             ",".join(last_scope.get("out_of_scope_hits") or []),
             ",".join(last_scope.get("missing_verbatim_locks") or []),
-            "empty" if empty_change else "",
+            "empty" if output_mode == "code" and not has_changes else "",
         ])
         if prev_err_sig and curr_sig == prev_err_sig:
             circuit_breaker = "identical_error_no_progress"
@@ -188,6 +199,7 @@ def run_supervised_rounds(
         "changeset": last_cs,
         "gate_report": {
             "passed": gate_passed,
+            "round_changed": last_cs["digest"] != start_digest if start_digest is not None else round_changed,
             "auto_bounces_used": bounces_used,
             "circuit_breaker": circuit_breaker,
             "scope_and_locks": last_scope,
